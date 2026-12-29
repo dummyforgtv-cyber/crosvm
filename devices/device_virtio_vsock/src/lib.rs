@@ -4,14 +4,17 @@
 
 //! This module implements the virtio vsock device.
 //!
-//! Currently, this is only implemented for Windows.
-//! For Linux, please use the vhost-vsock device, which delegates the vsock
-//! implementation to the kernel.
+//! On Linux, this supports both the kernel vhost-vsock backend and a userspace
+//! hybrid-vsock backend multiplexed over a host Unix domain socket.
 
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub mod hybrid;
 mod sys;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub mod vhost;
 
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub use hybrid::HybridVsock;
 pub use sys::VirtioVsockModule;
 pub use sys::Vsock;
 pub use sys::VsockConfig;

@@ -2347,12 +2347,16 @@ pub struct RunCommand {
     ///         per device.
     pub virtio_snd: Vec<SndParameters>,
 
-    #[argh(option, arg_name = "cid=CID[,device=VHOST_DEVICE]")]
+    #[argh(option, arg_name = "cid=CID[,device=VHOST_DEVICE|socket=SOCKET_PATH]")]
     /// add a vsock device. Since a guest can only have one CID,
     /// this option can only be specified once.
     ///     cid=CID - CID to use for the device.
     ///     device=VHOST_DEVICE - path to the vhost-vsock device to
     ///         use (Linux only). Defaults to /dev/vhost-vsock.
+    ///         Mutually exclusive with `socket`.
+    ///     socket=SOCKET_PATH - path to a host Unix domain socket for
+    ///         userspace hybrid-vsock multiplexing (Linux only).
+    ///         Mutually exclusive with `device`.
     ///     max-queue-sizes=[uint,uint,uint] - Max size of each
     ///         virtio queue.
     pub vsock: Option<VsockConfig>,

@@ -845,6 +845,9 @@ impl VirtioDeviceBuilder for &VsockConfig {
         if self.max_queue_sizes.is_some() {
             bail!("vhost-user vsock doesn't support max-queue-sizes option");
         }
+        if self.socket.is_some() {
+            bail!("vhost-user vsock doesn't support hybrid-vsock socket option");
+        }
 
         let vsock_device = VhostUserVsockDevice::new(self.cid, &self.vhost_device)?;
 

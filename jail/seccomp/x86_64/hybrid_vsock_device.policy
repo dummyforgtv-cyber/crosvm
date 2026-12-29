@@ -1,0 +1,19 @@
+# Copyright 2026 The ChromiumOS Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Policy file for a hybrid-vsock device used as a regular, in-VMM virtio device.
+
+@include /usr/share/policy/crosvm/common_device.policy
+
+accept4: 1
+accept: 1
+connect: 1
+ioctl: arg1 == FIONBIO
+open: return ENOENT
+openat: return ENOENT
+prctl: arg0 == PR_SET_NAME
+shutdown: 1
+socket: arg0 == AF_UNIX
+unlink: 1
+unlinkat: 1
