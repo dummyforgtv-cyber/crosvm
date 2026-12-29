@@ -85,6 +85,7 @@ use device_virtio_net::NetParametersMode;
 #[cfg(feature = "pci-hotplug")]
 use device_virtio_net::NetPciHotplugResourceCarrier;
 use devices::create_devices_worker_thread;
+use devices::serial_device::SerialHardware;
 #[cfg(all(feature = "pvclock", target_arch = "x86_64"))]
 use devices::tsc::get_tsc_sync_mitigations;
 use devices::vfio::VfioContainerManager;
@@ -2402,9 +2403,37 @@ fn run_vm(
         })
         .collect();
 
+    let serial_jail = if cfg
+        .serial_parameters
+        .values()
+        .any(|p| p.hardware == SerialHardware::Serial)
+    {
+        simple_jail(cfg.jail_config.as_ref(), "serial_device")?
+    } else {
+        None
+    };
+
+    let debugcon_jail = if cfg!(target_arch = "x86_64")
+        && cfg
+            .serial_parameters
+            .values()
+            .any(|p| p.hardware == SerialHardware::Debugcon)
+    {
+        simple_jail(cfg.jail_config.as_ref(), "serial_device")?
+    } else {
+        None
+    };
+
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let pflash_jail = if cfg.pflash_parameters.is_some() {
         simple_jail(cfg.jail_config.as_ref(), "block_device")?
+    } else {
+        None
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let fw_cfg_jail = if components.fw_cfg_enable {
+        simple_jail(cfg.jail_config.as_ref(), "fw_cfg_device")?
     } else {
         None
     };
@@ -2415,7 +2444,7 @@ fn run_vm(
         &vm_evt_wrtube,
         &mut sys_allocator,
         &cfg.serial_parameters,
-        simple_jail(cfg.jail_config.as_ref(), "serial_device")?,
+        serial_jail,
         battery,
         vm,
         ramoops_region,
@@ -2423,11 +2452,11 @@ fn run_vm(
         irq_chip.clone(),
         &mut vcpu_ids,
         cfg.dump_device_tree_blob.clone(),
-        simple_jail(cfg.jail_config.as_ref(), "serial_device")?,
+        debugcon_jail,
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         pflash_jail,
         #[cfg(target_arch = "x86_64")]
-        simple_jail(cfg.jail_config.as_ref(), "fw_cfg_device")?,
+        fw_cfg_jail,
         #[cfg(feature = "swap")]
         &mut swap_controller,
         guest_suspended_cvar.clone(),
