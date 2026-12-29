@@ -1567,6 +1567,7 @@ fn run_control(
             guest_os.vcpu_count,
             |image| guest_os.irq_chip.restore(image, guest_os.vcpu_count),
             /* require_encrypted= */ false,
+            vm_control::RestoreMemoryOptions::default(),
             &mut suspended_pvclock_state,
             &*guest_os.vm,
         )?;

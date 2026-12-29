@@ -412,6 +412,48 @@ pub enum SnapshotCommand {
     },
 }
 
+/// Strategy for restoring guest memory from a snapshot.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestoreMemMode {
+    /// Copy snapshot memory into guest RAM during restore.
+    #[default]
+    Copy,
+    /// Map an uncompressed sparse snapshot memory file `MAP_PRIVATE` (copy-on-write) into guest
+    /// memory for lazy fault-in and host page-cache sharing across clones.
+    Cow,
+}
+
+impl std::str::FromStr for RestoreMemMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "copy" => Ok(Self::Copy),
+            "cow" => Ok(Self::Cow),
+            _ => Err(format!(
+                "invalid restore memory mode {s:?}: expected 'copy' or 'cow'"
+            )),
+        }
+    }
+}
+
+impl Display for RestoreMemMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Copy => write!(f, "copy"),
+            Self::Cow => write!(f, "cow"),
+        }
+    }
+}
+
+/// Options controlling how guest memory is restored from a snapshot.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreMemoryOptions {
+    pub mode: RestoreMemMode,
+    pub prefault: bool,
+}
+
 /// Commands for actions on devices and the devices control thread.
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DeviceControlCommand {
@@ -2648,18 +2690,33 @@ fn do_snapshot(
         let mem_snap_start = Instant::now();
         // Use 64MB chunks when writing the memory snapshot (if encryption is used).
         const MEMORY_SNAP_ENCRYPTED_CHUNK_SIZE_BYTES: usize = 1024 * 1024 * 64;
-        // SAFETY:
-        // VM & devices are stopped.
-        let guest_memory_metadata = unsafe {
-            vm.get_memory()
-                .snapshot(
-                    &mut snapshot_writer.raw_fragment_with_chunk_size(
-                        "mem",
-                        MEMORY_SNAP_ENCRYPTED_CHUNK_SIZE_BYTES,
-                    )?,
-                    compress_memory,
-                )
-                .context("failed to snapshot memory")?
+        // Write uncompressed, unencrypted memory snapshots in the offset-aligned sparse format so
+        // they can be directly mmap-ed (e.g. CoW lazy restore) while preserving sparse disk usage.
+        let guest_memory_metadata = if !compress_memory && !snapshot_writer.is_encrypted() {
+            let mut mem_file = snapshot_writer
+                .raw_fragment_file("mem")?
+                .context("unencrypted snapshot writer did not return a file for mem fragment")?;
+            // SAFETY:
+            // VM & devices are stopped.
+            unsafe {
+                vm.get_memory()
+                    .snapshot_sparse(&mut mem_file)
+                    .context("failed to snapshot sparse memory")?
+            }
+        } else {
+            // SAFETY:
+            // VM & devices are stopped.
+            unsafe {
+                vm.get_memory()
+                    .snapshot(
+                        &mut snapshot_writer.raw_fragment_with_chunk_size(
+                            "mem",
+                            MEMORY_SNAP_ENCRYPTED_CHUNK_SIZE_BYTES,
+                        )?,
+                        compress_memory,
+                    )
+                    .context("failed to snapshot memory")?
+            }
         };
         snapshot_writer.write_fragment("mem_metadata", &guest_memory_metadata)?;
 
@@ -2715,6 +2772,7 @@ pub fn do_restore(
     vcpu_size: usize,
     mut restore_irqchip: impl FnMut(AnySnapshot) -> anyhow::Result<()>,
     require_encrypted: bool,
+    memory_options: RestoreMemoryOptions,
     suspended_pvclock_state: &mut Option<hypervisor::ClockState>,
     vm: &dyn Vm,
 ) -> anyhow::Result<()> {
@@ -2769,19 +2827,56 @@ pub fn do_restore(
     {
         let mem_restore_start = Instant::now();
         let guest_memory_metadata = snapshot_reader.read_fragment("mem_metadata")?;
-        // SAFETY:
-        // VM & devices are stopped.
-        unsafe {
-            vm.get_memory().restore(
-                guest_memory_metadata,
-                &mut snapshot_reader.raw_fragment("mem")?,
-            )?
-        };
+        match memory_options.mode {
+            RestoreMemMode::Copy => {
+                if let Some(mut mem_file) = snapshot_reader.raw_fragment_file("mem")? {
+                    // SAFETY:
+                    // VM & devices are stopped.
+                    unsafe {
+                        vm.get_memory()
+                            .restore_from_file(guest_memory_metadata, &mut mem_file)?
+                    };
+                } else {
+                    // SAFETY:
+                    // VM & devices are stopped.
+                    unsafe {
+                        vm.get_memory().restore(
+                            guest_memory_metadata,
+                            &mut snapshot_reader.raw_fragment("mem")?,
+                        )?
+                    };
+                }
+            }
+            RestoreMemMode::Cow => {
+                #[cfg(any(target_os = "android", target_os = "linux"))]
+                {
+                    let mem_file = snapshot_reader
+                        .raw_fragment_file("mem")?
+                        .context("CoW memory restore is not supported for encrypted snapshots")?;
+                    // SAFETY:
+                    // VM & devices are stopped. Callers validate single-process ownership (no
+                    // sandboxed device processes or vhost-user backends).
+                    unsafe {
+                        vm.get_memory().restore_cow(
+                            guest_memory_metadata,
+                            &mem_file,
+                            memory_options.prefault,
+                        )?
+                    };
+                }
+                #[cfg(not(any(target_os = "android", target_os = "linux")))]
+                {
+                    bail!("CoW memory restore is only supported on Linux");
+                }
+            }
+        }
         let mem_restore_duration_ms = mem_restore_start.elapsed().as_millis();
         info!(
-            "snapshot: memory restored {}MB in {}ms",
+            "snapshot: memory restored {}MB in {}ms (mode={}, prefault={})",
             vm.get_memory().memory_size() / 1024 / 1024,
-            mem_restore_duration_ms
+            mem_restore_duration_ms,
+            memory_options.mode,
+            memory_options.prefault,
         );
         metrics::log_metric_with_details(
             metrics::MetricEventType::SnapshotRestoreMemoryLatency,

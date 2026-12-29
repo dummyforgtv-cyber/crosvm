@@ -447,6 +447,8 @@ pub struct MemoryMappingBuilder<'a> {
     #[cfg_attr(target_os = "macos", allow(unused))]
     #[cfg_attr(windows, allow(unused))]
     pub(crate) populate: bool,
+    #[cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(unused))]
+    pub(crate) map_private: bool,
 }
 
 /// Builds a MemoryMapping object from the specified arguments.
@@ -461,6 +463,7 @@ impl<'a> MemoryMappingBuilder<'a> {
             align: None,
             protection: None,
             populate: false,
+            map_private: false,
         }
     }
 

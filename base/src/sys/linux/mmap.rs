@@ -255,6 +255,57 @@ impl MemoryMapping {
         MemoryMapping::try_mmap(Some(addr), size, None, prot.into(), Some((fd, offset)))
     }
 
+    /// Maps `size` bytes starting at `offset` from the given `fd` with the requested `prot`,
+    /// `populate`, and `map_private` (`MAP_PRIVATE` vs `MAP_SHARED`) options.
+    pub fn from_fd_offset_protection_populate_private(
+        fd: &dyn AsRawDescriptor,
+        size: usize,
+        offset: u64,
+        align: u64,
+        prot: Protection,
+        populate: bool,
+        map_private: bool,
+    ) -> Result<MemoryMapping> {
+        // SAFETY:
+        // This is safe because we are creating a new mapping in a place not already used
+        // by any other area in this process.
+        unsafe {
+            MemoryMapping::try_mmap_with_flags(
+                None,
+                size,
+                Some(align),
+                prot.into(),
+                Some((fd, offset)),
+                populate,
+                map_private,
+            )
+        }
+    }
+
+    /// Creates an anonymous mapping of `size` bytes with `prot` protection and optional
+    /// `MAP_PRIVATE`.
+    pub fn new_protection_private(
+        size: usize,
+        align: Option<u64>,
+        prot: Protection,
+        map_private: bool,
+    ) -> Result<MemoryMapping> {
+        // SAFETY:
+        // This is safe because we are creating an anonymous mapping in a place not already used by
+        // any other area in this process.
+        unsafe {
+            MemoryMapping::try_mmap_with_flags(
+                None,
+                size,
+                align,
+                prot.into(),
+                None,
+                false,
+                map_private,
+            )
+        }
+    }
+
     /// Helper wrapper around try_mmap_populate when without MAP_POPULATE
     unsafe fn try_mmap(
         addr: Option<*mut u8>,
@@ -266,8 +317,7 @@ impl MemoryMapping {
         MemoryMapping::try_mmap_populate(addr, size, align, prot, fd, false)
     }
 
-    /// Helper wrapper around libc::mmap that does some basic validation, and calls
-    /// madvise with MADV_DONTDUMP on the created mmap
+    /// Helper wrapper around try_mmap_with_flags defaulting to MAP_SHARED.
     unsafe fn try_mmap_populate(
         addr: Option<*mut u8>,
         size: usize,
@@ -276,7 +326,25 @@ impl MemoryMapping {
         fd: Option<(&dyn AsRawDescriptor, u64)>,
         populate: bool,
     ) -> Result<MemoryMapping> {
-        let mut flags = libc::MAP_SHARED;
+        MemoryMapping::try_mmap_with_flags(addr, size, align, prot, fd, populate, false)
+    }
+
+    /// Helper wrapper around libc::mmap that does some basic validation, and calls
+    /// madvise with MADV_DONTDUMP on the created mmap
+    unsafe fn try_mmap_with_flags(
+        addr: Option<*mut u8>,
+        size: usize,
+        align: Option<u64>,
+        prot: c_int,
+        fd: Option<(&dyn AsRawDescriptor, u64)>,
+        populate: bool,
+        map_private: bool,
+    ) -> Result<MemoryMapping> {
+        let mut flags = if map_private {
+            libc::MAP_PRIVATE
+        } else {
+            libc::MAP_SHARED
+        };
         if populate {
             flags |= libc::MAP_POPULATE;
         }
@@ -453,6 +521,110 @@ impl MemoryMapping {
         };
         if ret == -1 {
             return Err(Error::SystemCallFailed(ErrnoError::last()));
+        }
+        Ok(())
+    }
+
+    /// Atomically replaces this mapping in-place with a `MAP_PRIVATE` mapping backed by `fd`
+    /// starting at `offset` bytes.
+    ///
+    /// # Safety
+    /// The caller must guarantee exclusive access to the mapping (no other threads, vCPUs, or
+    /// devices may concurrently access the mapped address range during this call).
+    pub unsafe fn remap_file_private(
+        &self,
+        fd: &dyn AsRawDescriptor,
+        offset: u64,
+        prot: Protection,
+        populate: bool,
+    ) -> Result<()> {
+        if offset > libc::off64_t::MAX as u64 {
+            return Err(Error::InvalidOffset);
+        }
+        if offset % pagesize() as u64 != 0 {
+            return Err(Error::NotPageAligned);
+        }
+        let mut flags = libc::MAP_PRIVATE | libc::MAP_FIXED;
+        if populate {
+            flags |= libc::MAP_POPULATE;
+        }
+        // SAFETY:
+        // `self.addr` and `self.size` represent a valid mapping owned by `self`, and the caller
+        // guarantees exclusive access for the duration of this remap.
+        let addr = unsafe {
+            libc::mmap64(
+                self.addr as *mut libc::c_void,
+                self.size,
+                prot.into(),
+                flags,
+                fd.as_raw_descriptor(),
+                offset as libc::off64_t,
+            )
+        };
+        if addr == libc::MAP_FAILED {
+            return Err(Error::SystemCallFailed(ErrnoError::last()));
+        }
+        debug_assert_eq!(addr as *mut u8, self.addr);
+        // SAFETY: `addr` and `self.size` are valid and mapped.
+        let _ = unsafe { libc::madvise(addr, self.size, libc::MADV_DONTDUMP) };
+        // SAFETY: `addr` and `self.size` are valid and mapped; KSM is only a hint.
+        let _ = unsafe { libc::madvise(addr, self.size, libc::MADV_MERGEABLE) };
+        Ok(())
+    }
+
+    /// Replaces the specified range of a `MAP_PRIVATE` mapping with anonymous zero pages (and
+    /// zeroes any unaligned leading/trailing sub-page bytes) without modifying any underlying
+    /// file.
+    pub fn remove_private_range(&self, mem_offset: usize, count: usize) -> Result<()> {
+        let end = self
+            .range_end(mem_offset, count)
+            .map_err(|_| Error::InvalidRange(mem_offset, count, self.size()))?;
+        if count == 0 {
+            return Ok(());
+        }
+        let pg = pagesize();
+        let aligned_start = (mem_offset + pg - 1) & !(pg - 1);
+        let aligned_end = end & !(pg - 1);
+
+        if aligned_start < aligned_end {
+            // Zero unaligned head before first full page.
+            for idx in mem_offset..aligned_start {
+                // SAFETY: `idx < self.size()` is guaranteed by `range_end`.
+                unsafe { std::ptr::write_volatile(self.addr.add(idx), 0) };
+            }
+            let aligned_len = aligned_end - aligned_start;
+            // SAFETY:
+            // `self.addr + aligned_start` is page-aligned and within `[self.addr, self.addr +
+            // self.size())`. Replacing this private sub-range with an anonymous private zero
+            // mapping frees dirty pages and detaches from the backing file.
+            let addr = unsafe {
+                libc::mmap64(
+                    self.addr.add(aligned_start) as *mut libc::c_void,
+                    aligned_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if addr == libc::MAP_FAILED {
+                return Err(Error::SystemCallFailed(ErrnoError::last()));
+            }
+            // SAFETY: `addr` and `aligned_len` are valid and mapped.
+            let _ = unsafe { libc::madvise(addr, aligned_len, libc::MADV_DONTDUMP) };
+            // SAFETY: `addr` and `aligned_len` are valid and mapped.
+            let _ = unsafe { libc::madvise(addr, aligned_len, libc::MADV_MERGEABLE) };
+            // Zero unaligned tail after last full page.
+            for idx in aligned_end..end {
+                // SAFETY: `idx < self.size()` is guaranteed by `range_end`.
+                unsafe { std::ptr::write_volatile(self.addr.add(idx), 0) };
+            }
+        } else {
+            // Range does not contain any complete page; zero bytes directly.
+            for idx in mem_offset..end {
+                // SAFETY: `idx < self.size()` is guaranteed by `range_end`.
+                unsafe { std::ptr::write_volatile(self.addr.add(idx), 0) };
+            }
         }
         Ok(())
     }
@@ -857,6 +1029,28 @@ impl CrateMemoryMapping {
         self.mapping.use_hugepages()
     }
 
+    /// Atomically replaces this mapping in-place with a `MAP_PRIVATE` mapping backed by `fd`
+    /// starting at `offset` bytes.
+    ///
+    /// # Safety
+    /// The caller must guarantee exclusive access to the mapping for the duration of this call.
+    pub unsafe fn remap_file_private(
+        &self,
+        fd: &dyn AsRawDescriptor,
+        offset: u64,
+        prot: Protection,
+        populate: bool,
+    ) -> Result<()> {
+        // SAFETY: Caller guarantees exclusive access to the mapping.
+        unsafe { self.mapping.remap_file_private(fd, offset, prot, populate) }
+    }
+
+    /// Replaces the specified range of a `MAP_PRIVATE` mapping with anonymous zero pages without
+    /// modifying any underlying file.
+    pub fn remove_private_range(&self, mem_offset: usize, count: usize) -> Result<()> {
+        self.mapping.remove_private_range(mem_offset, count)
+    }
+
     pub fn from_raw_ptr(addr: RawDescriptor, size: usize) -> Result<CrateMemoryMapping> {
         MemoryMapping::from_fd_offset(&Descriptor(addr), size, 0).map(|mapping| {
             CrateMemoryMapping {
@@ -928,6 +1122,14 @@ impl<'a> MemoryMappingBuilder<'a> {
         self
     }
 
+    /// Request a private copy-on-write mapping (`MAP_PRIVATE`) instead of `MAP_SHARED`.
+    ///
+    /// Default: `MAP_SHARED`
+    pub fn map_private(mut self) -> MemoryMappingBuilder<'a> {
+        self.map_private = true;
+        self
+    }
+
     /// Build a MemoryMapping from the provided options.
     pub fn build(self) -> Result<CrateMemoryMapping> {
         match self.descriptor {
@@ -937,22 +1139,24 @@ impl<'a> MemoryMappingBuilder<'a> {
                     return Err(Error::InvalidArgument);
                 }
                 MemoryMappingBuilder::wrap(
-                    MemoryMapping::new_protection(
+                    MemoryMapping::new_protection_private(
                         self.size,
                         self.align,
                         self.protection.unwrap_or_else(Protection::read_write),
+                        self.map_private,
                     )?,
                     None,
                 )
             }
             Some(descriptor) => MemoryMappingBuilder::wrap(
-                MemoryMapping::from_fd_offset_protection_populate(
+                MemoryMapping::from_fd_offset_protection_populate_private(
                     descriptor,
                     self.size,
                     self.offset.unwrap_or(0),
                     self.align.unwrap_or(0),
                     self.protection.unwrap_or_else(Protection::read_write),
                     self.populate,
+                    self.map_private,
                 )?,
                 None,
             ),
@@ -1207,5 +1411,82 @@ mod tests {
             Error::InvalidAddress => {}
             e => panic!("unexpected error: {e}"),
         }
+    }
+
+    #[test]
+    fn map_private_cow_isolation() {
+        use std::io::Read;
+        use std::io::Seek;
+        use std::io::SeekFrom;
+        use std::io::Write;
+
+        let ps = pagesize();
+        let mut f = tempfile().unwrap();
+        let initial = vec![0xABu8; ps * 2];
+        f.write_all(&initial).unwrap();
+        f.flush().unwrap();
+
+        let m1 = MemoryMappingBuilder::new(ps * 2)
+            .from_file(&f)
+            .map_private()
+            .build()
+            .unwrap();
+        let m2 = MemoryMappingBuilder::new(ps * 2)
+            .from_file(&f)
+            .map_private()
+            .populate()
+            .build()
+            .unwrap();
+
+        assert_eq!(m1.read_obj::<u64>(0).unwrap(), 0xABAB_ABAB_ABAB_ABAB);
+        assert_eq!(m2.read_obj::<u64>(0).unwrap(), 0xABAB_ABAB_ABAB_ABAB);
+
+        // Mutate m1; neither m2 nor the underlying file may change.
+        m1.write_obj(0x1122_3344_5566_7788u64, 0).unwrap();
+        assert_eq!(m1.read_obj::<u64>(0).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(m2.read_obj::<u64>(0).unwrap(), 0xABAB_ABAB_ABAB_ABAB);
+
+        // Remove range in m1: zeroes m1 without touching m2 or file.
+        m1.remove_private_range(0, ps).unwrap();
+        assert_eq!(m1.read_obj::<u64>(0).unwrap(), 0);
+        assert_eq!(m1.read_obj::<u64>(ps).unwrap(), 0xABAB_ABAB_ABAB_ABAB);
+        assert_eq!(m2.read_obj::<u64>(0).unwrap(), 0xABAB_ABAB_ABAB_ABAB);
+
+        // Sub-page remove_private_range also zeroes cleanly.
+        m1.remove_private_range(ps + 4, 8).unwrap();
+        assert_eq!(m1.read_obj::<u32>(ps).unwrap(), 0xABAB_ABAB);
+        assert_eq!(m1.read_obj::<u64>(ps + 4).unwrap(), 0);
+        assert_eq!(m1.read_obj::<u32>(ps + 12).unwrap(), 0xABAB_ABAB);
+
+        f.seek(SeekFrom::Start(0)).unwrap();
+        let mut disk = vec![0u8; 8];
+        f.read_exact(&mut disk).unwrap();
+        assert_eq!(disk, [0xABu8; 8]);
+    }
+
+    #[test]
+    fn remap_file_private_in_place() {
+        use std::io::Write;
+
+        let ps = pagesize();
+        let mut f = tempfile().unwrap();
+        let mut data = vec![0u8; ps * 2];
+        data[0..8].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+        data[ps..ps + 8].copy_from_slice(&0x1234_5678_9ABC_DEF0u64.to_le_bytes());
+        f.write_all(&data).unwrap();
+        f.flush().unwrap();
+
+        let m = MemoryMappingBuilder::new(ps * 2).build().unwrap();
+        let orig_ptr = m.as_ptr();
+        m.write_obj(0x9999u64, 0).unwrap();
+
+        // SAFETY: `m` is uniquely owned by this test.
+        unsafe {
+            m.remap_file_private(&f, 0, Protection::read_write(), false)
+                .unwrap();
+        }
+        assert_eq!(m.as_ptr(), orig_ptr);
+        assert_eq!(m.read_obj::<u64>(0).unwrap(), 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(m.read_obj::<u64>(ps).unwrap(), 0x1234_5678_9ABC_DEF0);
     }
 }

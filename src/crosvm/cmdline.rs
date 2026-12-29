@@ -78,6 +78,7 @@ use serde::Deserialize;
 use serde_keyvalue::FromKeyValues;
 #[cfg(feature = "vendor-devices")]
 use vendor_devices::VendorDeviceModule;
+use vm_control::RestoreMemMode;
 use vm_memory::FileBackedMappingParameters;
 
 #[cfg(feature = "gpu")]
@@ -1753,6 +1754,20 @@ pub struct RunCommand {
     /// path of the snapshot that is used to restore the VM on startup.
     pub restore: Option<PathBuf>,
 
+    #[argh(option, arg_name = "copy|cow")]
+    /// strategy for restoring guest memory from a snapshot (default: copy).
+    ///     copy - copy snapshot memory into guest RAM during restore.
+    ///     cow - map an uncompressed sparse snapshot memory file MAP_PRIVATE
+    ///           (copy-on-write) for lazy fault-in and host page-cache sharing
+    ///           across clones. Requires `--disable-sandbox` and no vhost-user,
+    ///           VFIO, virtio-fs, or pmem-ext2 devices.
+    pub restore_mem_mode: Option<RestoreMemMode>,
+
+    #[argh(switch)]
+    /// prefault guest memory pages (MAP_POPULATE) when restoring with
+    /// `--restore-mem-mode cow`. When omitted, pages are faulted in lazily.
+    pub restore_prefault: Option<bool>,
+
     #[argh(option, arg_name = "PATH[,key=value[,key=value[,...]]]", short = 'r')]
     /// (DEPRECATED): Use --block.
     /// path to a disk image followed by optional comma-separated
@@ -2834,7 +2849,12 @@ impl TryFrom<RunCommand> for super::config::Config {
         cfg.display_window_mouse = cmd.display_window_mouse.unwrap_or_default();
 
         cfg.swap_dir = cmd.swap_dir;
+        if cmd.restore_mem_mode.is_some() && cmd.restore.is_none() {
+            return Err("'restore-mem-mode' requires 'restore'".to_string());
+        }
         cfg.restore_path = cmd.restore;
+        cfg.restore_mem_mode = cmd.restore_mem_mode.unwrap_or_default();
+        cfg.restore_prefault = cmd.restore_prefault.unwrap_or_default();
         cfg.suspended = cmd.suspended.unwrap_or_default();
         cfg.suspended_vcpus = cmd.suspended_vcpus.unwrap_or_default();
 

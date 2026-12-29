@@ -894,7 +894,9 @@ pub struct Config {
     pub pvclock: bool,
     /// Must be `Some` iff `protection_type == ProtectionType::UnprotectedWithFirmware`.
     pub pvm_fw: Option<PathBuf>,
+    pub restore_mem_mode: vm_control::RestoreMemMode,
     pub restore_path: Option<PathBuf>,
+    pub restore_prefault: bool,
     pub rt_cpus: CpuSet,
     /// Note: virtio-console devices are present both in the serial_parameters field and in the
     /// virtio_device_modules field. They are only present in serial_parameters so that they get
@@ -1126,7 +1128,9 @@ impl Default for Config {
             #[cfg(feature = "pvclock")]
             pvclock: false,
             pvm_fw: None,
+            restore_mem_mode: vm_control::RestoreMemMode::Copy,
             restore_path: None,
+            restore_prefault: false,
             rt_cpus: Default::default(),
             serial_parameters: BTreeMap::new(),
             #[cfg(windows)]
@@ -1374,6 +1378,60 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
     #[cfg(feature = "swap")]
     if cfg.swap_dir.is_some() && cfg.jail_config.is_none() {
         return Err("'swap' and 'disable-sandbox' are mutually exclusive".to_string());
+    }
+
+    if cfg.restore_path.is_none() {
+        if cfg.restore_mem_mode != vm_control::RestoreMemMode::Copy {
+            return Err("'restore-mem-mode' requires 'restore'".to_string());
+        }
+        if cfg.restore_prefault {
+            return Err("'restore-prefault' requires 'restore'".to_string());
+        }
+    }
+
+    if cfg.restore_mem_mode == vm_control::RestoreMemMode::Cow {
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        return Err("'restore-mem-mode=cow' is only supported on Linux".to_string());
+
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            if cfg.jail_config.is_some() {
+                return Err(
+                    "'restore-mem-mode=cow' requires '--disable-sandbox' because MAP_PRIVATE \
+                     dirty pages are not shared with sandboxed device processes"
+                        .to_string(),
+                );
+            }
+            if !cfg.vhost_user.is_empty() {
+                return Err(
+                    "'restore-mem-mode=cow' is incompatible with vhost-user devices because \
+                     MAP_PRIVATE dirty pages are not shared across processes"
+                        .to_string(),
+                );
+            }
+            if cfg.swap_dir.is_some() {
+                return Err("'restore-mem-mode=cow' is incompatible with '--swap'".to_string());
+            }
+            if !cfg.vfio.is_empty() {
+                return Err("'restore-mem-mode=cow' is incompatible with VFIO devices".to_string());
+            }
+            if cfg.protection_type.isolates_memory() {
+                return Err("'restore-mem-mode=cow' is incompatible with protected VMs".to_string());
+            }
+            let has_jailed_module = cfg.virtio_device_modules.iter().any(|module| {
+                matches!(
+                    module,
+                    AnyVirtioDeviceModule::Fs(_) | AnyVirtioDeviceModule::PmemExt2(_)
+                )
+            });
+            if has_jailed_module {
+                return Err(
+                    "'restore-mem-mode=cow' is incompatible with devices that run in a separate \
+                     jailed process (virtio-fs, pmem-ext2)"
+                        .to_string(),
+                );
+            }
+        }
     }
 
     let multiport_uses_stdin = cfg.virtio_device_modules.iter().any(|module| {
@@ -2932,5 +2990,142 @@ mod tests {
         assert_eq!(affinity.get(&0), Some(&CpuSet::new([0])));
         assert_eq!(affinity.get(&1), Some(&CpuSet::new([2])));
         assert_eq!(affinity.get(&2), Some(&CpuSet::new([3])));
+    }
+
+    #[test]
+    fn parse_restore_mem_mode_and_prefault_options() {
+        // Default restore uses copy mode with prefault=false.
+        let cfg = config_from_args(&["--restore", "/tmp/snap", "/dev/null"]);
+        assert_eq!(cfg.restore_path, Some(PathBuf::from("/tmp/snap")));
+        assert_eq!(cfg.restore_mem_mode, vm_control::RestoreMemMode::Copy);
+        assert!(!cfg.restore_prefault);
+
+        // Explicit copy mode works.
+        let cfg = config_from_args(&[
+            "--restore",
+            "/tmp/snap",
+            "--restore-mem-mode",
+            "copy",
+            "/dev/null",
+        ]);
+        assert_eq!(cfg.restore_mem_mode, vm_control::RestoreMemMode::Copy);
+        assert!(!cfg.restore_prefault);
+
+        // Invalid mode rejected by argh.
+        assert!(crate::crosvm::cmdline::RunCommand::from_args(
+            &[],
+            &[
+                "--restore",
+                "/tmp/snap",
+                "--restore-mem-mode",
+                "invalid",
+                "/dev/null"
+            ],
+        )
+        .is_err());
+
+        // --restore-mem-mode and --restore-prefault require --restore.
+        let err = TryInto::<Config>::try_into(
+            crate::crosvm::cmdline::RunCommand::from_args(
+                &[],
+                &[
+                    "--disable-sandbox",
+                    "--restore-mem-mode",
+                    "cow",
+                    "/dev/null",
+                ],
+            )
+            .unwrap(),
+        )
+        .err()
+        .expect("expected error when --restore-mem-mode is passed without --restore");
+        assert!(err.contains("restore"), "unexpected error: {err}");
+
+        let err = TryInto::<Config>::try_into(
+            crate::crosvm::cmdline::RunCommand::from_args(
+                &[],
+                &["--disable-sandbox", "--restore-prefault", "/dev/null"],
+            )
+            .unwrap(),
+        )
+        .err()
+        .expect("expected error when --restore-prefault is passed without --restore");
+        assert!(err.contains("restore"), "unexpected error: {err}");
+
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            // CoW mode with --disable-sandbox succeeds (both lazy and prefault).
+            let cfg = config_from_args(&[
+                "--disable-sandbox",
+                "--restore",
+                "/tmp/snap",
+                "--restore-mem-mode",
+                "cow",
+                "/dev/null",
+            ]);
+            assert_eq!(cfg.restore_mem_mode, vm_control::RestoreMemMode::Cow);
+            assert!(!cfg.restore_prefault);
+
+            let cfg = config_from_args(&[
+                "--disable-sandbox",
+                "--restore",
+                "/tmp/snap",
+                "--restore-mem-mode",
+                "cow",
+                "--restore-prefault",
+                "/dev/null",
+            ]);
+            assert_eq!(cfg.restore_mem_mode, vm_control::RestoreMemMode::Cow);
+            assert!(cfg.restore_prefault);
+
+            // CoW mode MUST be rejected when sandbox is enabled.
+            let mut sandboxed_cfg = config_from_args(&["--restore", "/tmp/snap", "/dev/null"]);
+            sandboxed_cfg.jail_config = Some(Default::default());
+            sandboxed_cfg.restore_mem_mode = vm_control::RestoreMemMode::Cow;
+            let err = validate_config(&mut sandboxed_cfg).unwrap_err();
+            assert!(err.contains("disable-sandbox"), "unexpected error: {err}");
+
+            // CoW mode MUST be rejected when vhost-user is configured.
+            let err = TryInto::<Config>::try_into(
+                crate::crosvm::cmdline::RunCommand::from_args(
+                    &[],
+                    &[
+                        "--disable-sandbox",
+                        "--vhost-user",
+                        "block,socket=sock",
+                        "--restore",
+                        "/tmp/snap",
+                        "--restore-mem-mode",
+                        "cow",
+                        "/dev/null",
+                    ],
+                )
+                .unwrap(),
+            )
+            .err()
+            .expect("expected error for cow mode with vhost-user");
+            assert!(err.contains("vhost-user"), "unexpected error: {err}");
+
+            // CoW mode MUST be rejected when virtio-fs is configured (always forks a jail).
+            let err = TryInto::<Config>::try_into(
+                crate::crosvm::cmdline::RunCommand::from_args(
+                    &[],
+                    &[
+                        "--disable-sandbox",
+                        "--shared-dir",
+                        "/tmp:tag:type=fs",
+                        "--restore",
+                        "/tmp/snap",
+                        "--restore-mem-mode",
+                        "cow",
+                        "/dev/null",
+                    ],
+                )
+                .unwrap(),
+            )
+            .err()
+            .expect("expected error for cow mode with virtio-fs");
+            assert!(err.contains("virtio-fs"), "unexpected error: {err}");
+        }
     }
 }

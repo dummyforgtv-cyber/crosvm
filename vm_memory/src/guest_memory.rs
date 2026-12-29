@@ -8,10 +8,16 @@ use std::convert::AsRef;
 use std::convert::TryFrom;
 use std::fs::File;
 use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::io::Write;
 use std::marker::Send;
 use std::marker::Sync;
 use std::result;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+use std::sync::atomic::AtomicBool;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::bail;
@@ -213,6 +219,11 @@ pub struct MemoryRegion {
     obj_offset: u64,
 
     options: MemoryRegionOptions,
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub(crate) is_private: AtomicBool,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub(crate) dontfork: AtomicBool,
 }
 
 impl MemoryRegion {
@@ -235,6 +246,10 @@ impl MemoryRegion {
             shared_obj: BackingObject::Shm(shm),
             obj_offset: offset,
             options: Default::default(),
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            is_private: AtomicBool::new(false),
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            dontfork: AtomicBool::new(false),
         })
     }
 
@@ -257,6 +272,10 @@ impl MemoryRegion {
             shared_obj: BackingObject::File(file),
             obj_offset: offset,
             options: Default::default(),
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            is_private: AtomicBool::new(false),
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            dontfork: AtomicBool::new(false),
         })
     }
 
@@ -289,6 +308,7 @@ pub struct GuestMemory {
     regions: Arc<[MemoryRegion]>,
     locked: bool,
     use_punchhole_locked: bool,
+    hugepages: bool,
 }
 
 impl AsRawDescriptors for GuestMemory {
@@ -379,6 +399,10 @@ impl GuestMemory {
                     shared_obj: BackingObject::File(Arc::new(file)),
                     obj_offset: file_backed.offset,
                     options: range.2.clone(),
+                    #[cfg(any(target_os = "android", target_os = "linux"))]
+                    is_private: AtomicBool::new(false),
+                    #[cfg(any(target_os = "android", target_os = "linux"))]
+                    dontfork: AtomicBool::new(false),
                 });
             } else {
                 let mapping = MemoryMappingBuilder::new(size)
@@ -393,6 +417,10 @@ impl GuestMemory {
                     shared_obj: BackingObject::Shm(shm.clone()),
                     obj_offset: shm_offset,
                     options: range.2.clone(),
+                    #[cfg(any(target_os = "android", target_os = "linux"))]
+                    is_private: AtomicBool::new(false),
+                    #[cfg(any(target_os = "android", target_os = "linux"))]
+                    dontfork: AtomicBool::new(false),
                 });
                 shm_offset += size as u64;
             }
@@ -402,6 +430,7 @@ impl GuestMemory {
             regions: Arc::from(regions),
             locked: false,
             use_punchhole_locked: false,
+            hugepages: false,
         })
     }
 
@@ -444,6 +473,7 @@ impl GuestMemory {
             regions: Arc::from(regions),
             locked: false,
             use_punchhole_locked: false,
+            hugepages: false,
         })
     }
 
@@ -973,7 +1003,7 @@ impl GuestMemory {
             })
     }
 
-    /// Copy all guest memory into `w`.
+    /// Copy all guest memory into `w` using the packed format (optionally LZ4-compressed).
     ///
     /// # Safety
     /// Must have exclusive access to the guest memory for the duration of the
@@ -987,15 +1017,15 @@ impl GuestMemory {
         w: &mut T,
         compress: bool,
     ) -> anyhow::Result<AnySnapshot> {
-        fn go(
+        unsafe fn go(
             this: &GuestMemory,
             w: &mut impl Write,
         ) -> anyhow::Result<Vec<MemoryRegionSnapshotMetadata>> {
             let mut regions = Vec::new();
             for region in this.regions.iter() {
-                let data_ranges = region
-                    .find_data_ranges()
-                    .context("find_data_ranges failed")?;
+                // SAFETY: Caller guarantees exclusive access to guest memory.
+                let data_ranges =
+                    unsafe { region.find_data_ranges() }.context("find_data_ranges failed")?;
                 for range in &data_ranges {
                     let region_vslice = region
                         .mapping
@@ -1025,20 +1055,84 @@ impl GuestMemory {
 
         let regions = if compress {
             let mut w = lz4_flex::frame::FrameEncoder::new(w);
-            let regions = go(self, &mut w)?;
+            // SAFETY: Caller guarantees exclusive access to guest memory.
+            let regions = unsafe { go(self, &mut w)? };
             w.finish()?;
             regions
         } else {
-            go(self, w)?
+            // SAFETY: Caller guarantees exclusive access to guest memory.
+            unsafe { go(self, w)? }
         };
 
         AnySnapshot::to_any(MemorySnapshotMetadata {
             regions,
             compressed: compress,
+            format: MemorySnapshotFormat::Packed,
+        })
+    }
+
+    /// Write all guest memory into `file` using the offset-aligned sparse format.
+    ///
+    /// Each memory region `i` occupies `[file_offset, file_offset + size)` back-to-back in `file`.
+    /// Only non-zero `data_ranges` are written; holes remain sparse zero ranges in `file`, and the
+    /// file length is extended to the total logical guest memory size so the entire range can be
+    /// directly `mmap`-ed (e.g. via [`GuestMemory::restore_cow`]) without risking `SIGBUS`.
+    ///
+    /// # Safety
+    /// Must have exclusive access to the guest memory for the duration of the call (e.g. all vCPUs
+    /// and devices must be stopped).
+    #[deny(unsafe_op_in_unsafe_fn)]
+    pub unsafe fn snapshot_sparse(&self, file: &mut File) -> anyhow::Result<AnySnapshot> {
+        file.set_len(0)?;
+        let mut regions = Vec::with_capacity(self.regions.len());
+        let mut region_file_offset: u64 = 0;
+
+        for region in self.regions.iter() {
+            // SAFETY: Caller guarantees exclusive access to guest memory.
+            let data_ranges =
+                unsafe { region.find_data_ranges() }.context("find_data_ranges failed")?;
+            for range in &data_ranges {
+                let range_len = range
+                    .end
+                    .checked_sub(range.start)
+                    .context("invalid data range")?;
+                if range_len == 0 {
+                    continue;
+                }
+                let file_offset = region_file_offset
+                    .checked_add(range.start as u64)
+                    .context("snapshot file offset overflow")?;
+                file.seek(SeekFrom::Start(file_offset))?;
+                let region_vslice = region.mapping.get_slice(range.start, range_len)?;
+                // SAFETY:
+                // See `Self::snapshot` for the detailed safety statement.
+                file.write_all(unsafe {
+                    std::slice::from_raw_parts(region_vslice.as_ptr(), region_vslice.size())
+                })?;
+            }
+            region_file_offset = region_file_offset
+                .checked_add(region.mapping.size() as u64)
+                .context("snapshot total size overflow")?;
+            regions.push(MemoryRegionSnapshotMetadata {
+                guest_base: region.guest_base.0,
+                size: region.mapping.size(),
+                data_ranges,
+            });
+        }
+
+        file.set_len(region_file_offset)?;
+
+        AnySnapshot::to_any(MemorySnapshotMetadata {
+            regions,
+            compressed: false,
+            format: MemorySnapshotFormat::Sparse,
         })
     }
 
     /// Restore the guest memory using the bytes from `r`.
+    ///
+    /// Supports both legacy packed (uncompressed or LZ4-compressed) and offset-aligned sparse
+    /// snapshot formats.
     ///
     /// # Safety
     /// Must have exclusive access to the guest memory for the duration of the
@@ -1048,7 +1142,20 @@ impl GuestMemory {
     /// `r` doesn't produce exactly as many bytes as needed.
     #[deny(unsafe_op_in_unsafe_fn)]
     pub unsafe fn restore<T: Read>(&self, metadata: AnySnapshot, r: &mut T) -> anyhow::Result<()> {
+        fn skip_exact(r: &mut dyn Read, count: u64) -> anyhow::Result<()> {
+            let skipped = std::io::copy(&mut r.take(count), &mut std::io::sink())?;
+            if skipped != count {
+                bail!(
+                    "unexpected EOF while skipping sparse snapshot hole: expected {count} bytes, got {skipped}"
+                );
+            }
+            Ok(())
+        }
+
         let metadata: MemorySnapshotMetadata = AnySnapshot::from_any(metadata)?;
+        if metadata.format == MemorySnapshotFormat::Sparse && metadata.compressed {
+            bail!("compressed sparse memory snapshots are not supported");
+        }
 
         let mut r: Box<dyn Read> = if metadata.compressed {
             Box::new(lz4_flex::frame::FrameDecoder::new(r))
@@ -1063,12 +1170,13 @@ impl GuestMemory {
                 self.regions.len()
             );
         }
-        for (region, metadata) in self.regions.iter().zip(metadata.regions.iter()) {
+        let is_sparse = metadata.format == MemorySnapshotFormat::Sparse;
+        for (region, meta) in self.regions.iter().zip(metadata.regions.iter()) {
             let MemoryRegionSnapshotMetadata {
                 guest_base,
                 size,
                 data_ranges,
-            } = metadata;
+            } = meta;
             if region.guest_base.0 != *guest_base || region.mapping.size() != *size {
                 bail!("snapshot memory regions don't match VM memory regions");
             }
@@ -1081,10 +1189,15 @@ impl GuestMemory {
                     .context("invalid data range")?;
                 if hole_size > 0 {
                     region.zero_range(prev_end, hole_size)?;
+                    if is_sparse {
+                        skip_exact(&mut *r, hole_size as u64)?;
+                    }
                 }
-                let region_vslice = region
-                    .mapping
-                    .get_slice(range.start, range.end - range.start)?;
+                let range_len = range
+                    .end
+                    .checked_sub(range.start)
+                    .context("invalid data range")?;
+                let region_vslice = region.mapping.get_slice(range.start, range_len)?;
 
                 // SAFETY:
                 // See `Self::snapshot` for the detailed safety statement, and
@@ -1102,6 +1215,9 @@ impl GuestMemory {
                 .context("invalid data range")?;
             if hole_size > 0 {
                 region.zero_range(prev_end, hole_size)?;
+                if is_sparse {
+                    skip_exact(&mut *r, hole_size as u64)?;
+                }
             }
         }
 
@@ -1113,12 +1229,249 @@ impl GuestMemory {
 
         Ok(())
     }
+
+    /// Restore the guest memory by copying from a seekable `File`.
+    ///
+    /// For sparse snapshots, seeks directly over holes in O(1) without reading zero bytes from the
+    /// file. For packed (compressed or uncompressed) snapshots, delegates to [`Self::restore`].
+    ///
+    /// # Safety
+    /// Must have exclusive access to the guest memory for the duration of the call (e.g. all vCPUs
+    /// and devices must be stopped).
+    #[deny(unsafe_op_in_unsafe_fn)]
+    pub unsafe fn restore_from_file(
+        &self,
+        metadata: AnySnapshot,
+        file: &mut File,
+    ) -> anyhow::Result<()> {
+        let parsed: MemorySnapshotMetadata = AnySnapshot::from_any(metadata.clone())?;
+        if parsed.format != MemorySnapshotFormat::Sparse {
+            // SAFETY: Caller guarantees exclusive access to guest memory.
+            return unsafe { self.restore(metadata, file) };
+        }
+        if parsed.compressed {
+            bail!("compressed sparse memory snapshots are not supported");
+        }
+        if self.regions.len() != parsed.regions.len() {
+            bail!(
+                "snapshot expected {} memory regions but VM has {}",
+                parsed.regions.len(),
+                self.regions.len()
+            );
+        }
+
+        let mut total_size: u64 = 0;
+        for (region, meta) in self.regions.iter().zip(parsed.regions.iter()) {
+            if region.guest_base.0 != meta.guest_base || region.mapping.size() != meta.size {
+                bail!("snapshot memory regions don't match VM memory regions");
+            }
+            total_size = total_size
+                .checked_add(meta.size as u64)
+                .context("snapshot total size overflow")?;
+        }
+        let file_len = file.metadata()?.len();
+        if file_len != total_size {
+            bail!(
+                "sparse snapshot memory file length mismatch: expected {total_size} bytes, got {file_len}"
+            );
+        }
+
+        let mut region_file_offset: u64 = 0;
+        for (region, meta) in self.regions.iter().zip(parsed.regions.iter()) {
+            let mut prev_end = 0;
+            for range in &meta.data_ranges {
+                let hole_size = range
+                    .start
+                    .checked_sub(prev_end)
+                    .context("invalid data range")?;
+                if hole_size > 0 {
+                    region.zero_range(prev_end, hole_size)?;
+                }
+                let range_len = range
+                    .end
+                    .checked_sub(range.start)
+                    .context("invalid data range")?;
+                if range_len > 0 {
+                    let file_offset = region_file_offset
+                        .checked_add(range.start as u64)
+                        .context("snapshot file offset overflow")?;
+                    file.seek(SeekFrom::Start(file_offset))?;
+                    let region_vslice = region.mapping.get_slice(range.start, range_len)?;
+                    // SAFETY:
+                    // See `Self::snapshot` for the detailed safety statement.
+                    file.read_exact(unsafe {
+                        std::slice::from_raw_parts_mut(
+                            region_vslice.as_mut_ptr(),
+                            region_vslice.size(),
+                        )
+                    })?;
+                }
+                prev_end = range.end;
+            }
+            let hole_size = region
+                .mapping
+                .size()
+                .checked_sub(prev_end)
+                .context("invalid data range")?;
+            if hole_size > 0 {
+                region.zero_range(prev_end, hole_size)?;
+            }
+            region_file_offset += region.mapping.size() as u64;
+        }
+
+        Ok(())
+    }
+
+    /// Restore the guest memory in-place by mapping an uncompressed sparse snapshot `file`
+    /// `MAP_PRIVATE` (copy-on-write) into each region.
+    ///
+    /// When `prefault` is `false`, pages are faulted in lazily from the host page cache on first
+    /// access. When `prefault` is `true`, `MAP_POPULATE` is passed to pre-populate page tables
+    /// while still sharing clean pages across clones via CoW.
+    ///
+    /// # Safety
+    /// Must have exclusive access to the guest memory for the duration of the call (e.g. all vCPUs
+    /// and devices must be stopped). Furthermore, because `MAP_PRIVATE` dirty pages are private to
+    /// this process's address space, the caller must ensure no separate process (such as sandboxed
+    /// device processes or `vhost-user` backends) accesses this `GuestMemory`.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[deny(unsafe_op_in_unsafe_fn)]
+    pub unsafe fn restore_cow(
+        &self,
+        metadata: AnySnapshot,
+        file: &File,
+        prefault: bool,
+    ) -> anyhow::Result<()> {
+        use base::linux::MemoryMappingUnix;
+
+        let metadata: MemorySnapshotMetadata = AnySnapshot::from_any(metadata)?;
+        if metadata.format != MemorySnapshotFormat::Sparse || metadata.compressed {
+            bail!(
+                "CoW memory restore requires an uncompressed sparse snapshot (got format={:?}, compressed={})",
+                metadata.format,
+                metadata.compressed
+            );
+        }
+        if self.regions.len() != metadata.regions.len() {
+            bail!(
+                "snapshot expected {} memory regions but VM has {}",
+                metadata.regions.len(),
+                self.regions.len()
+            );
+        }
+
+        let pg_size = pagesize();
+        let mut total_size: u64 = 0;
+        let mut region_offsets = Vec::with_capacity(self.regions.len());
+        for (region, meta) in self.regions.iter().zip(metadata.regions.iter()) {
+            if region.guest_base.0 != meta.guest_base || region.mapping.size() != meta.size {
+                bail!("snapshot memory regions don't match VM memory regions");
+            }
+            if meta.size % pg_size != 0 || total_size % pg_size as u64 != 0 {
+                bail!(
+                    "CoW memory restore requires page-aligned regions (guest_base={:#x}, size={:#x}, offset={:#x})",
+                    meta.guest_base,
+                    meta.size,
+                    total_size
+                );
+            }
+            region_offsets.push(total_size);
+            total_size = total_size
+                .checked_add(meta.size as u64)
+                .context("snapshot total size overflow")?;
+        }
+
+        let file_len = file.metadata()?.len();
+        if file_len != total_size {
+            bail!(
+                "sparse snapshot memory file length mismatch: expected {total_size} bytes, got {file_len}"
+            );
+        }
+
+        for (region, file_offset) in self.regions.iter().zip(region_offsets) {
+            let prot = match &region.options.file_backed {
+                Some(fb) if !fb.writable => base::Protection::read(),
+                _ => base::Protection::read_write(),
+            };
+            // SAFETY:
+            // Caller guarantees exclusive access to guest memory and single-process ownership.
+            unsafe {
+                region
+                    .mapping
+                    .remap_file_private(file, file_offset, prot, prefault)
+                    .with_context(|| {
+                        format!(
+                            "failed to CoW-map guest memory region at {:#x} (size={:#x}, offset={:#x})",
+                            region.guest_base.0,
+                            region.mapping.size(),
+                            file_offset
+                        )
+                    })?;
+            }
+            region.is_private.store(true, Ordering::Release);
+
+            // Re-apply memory policy hints to the newly installed VMA.
+            if self.hugepages {
+                if let Err(err) = region.mapping.use_hugepages() {
+                    println!("Failed to enable HUGEPAGE for CoW mapping {err}");
+                }
+            }
+            if self.locked {
+                if let Err(err) = region.mapping.lock_all() {
+                    println!("Failed to lock memory for CoW mapping {err}");
+                }
+            }
+            if region.dontfork.load(Ordering::Acquire) {
+                region
+                    .mapping
+                    .use_dontfork()
+                    .context("failed to re-apply MADV_DONTFORK on CoW mapping")?;
+            }
+
+            // Reclaim any pages previously dirtied in the initial shm (e.g. kernel/ACPI loaded
+            // during VM construction before cold restore) so they don't occupy tmpfs RAM.
+            if matches!(region.shared_obj, BackingObject::Shm(_)) {
+                let _ = base::sys::linux::fallocate(
+                    &region.shared_obj,
+                    base::sys::linux::FallocateMode::PunchHole,
+                    region.obj_offset,
+                    region.mapping.size() as u64,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns true if any region is currently backed by a `MAP_PRIVATE` mapping (e.g. after
+    /// [`Self::restore_cow`]).
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub fn has_private_mappings(&self) -> bool {
+        self.regions
+            .iter()
+            .any(|r| r.is_private.load(Ordering::Acquire))
+    }
+}
+
+/// On-disk layout of the `mem` snapshot fragment.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemorySnapshotFormat {
+    /// Legacy packed format: non-zero `data_ranges` are written contiguously into the `mem`
+    /// stream.
+    #[default]
+    Packed,
+    /// Offset-aligned sparse raw format: regions are placed back-to-back at page-aligned offsets,
+    /// with zero ranges left as sparse holes in the file.
+    Sparse,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct MemorySnapshotMetadata {
     regions: Vec<MemoryRegionSnapshotMetadata>,
     compressed: bool,
+    #[serde(default)]
+    format: MemorySnapshotFormat,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1462,6 +1815,7 @@ mod tests {
                     }
                 ],
                 compressed: false,
+                format: MemorySnapshotFormat::Packed,
             }
         );
         // We can't detect the holes on Windows yet.
@@ -1497,6 +1851,7 @@ mod tests {
                     }
                 ],
                 compressed: false,
+                format: MemorySnapshotFormat::Packed,
             }
         );
 
@@ -1518,5 +1873,434 @@ mod tests {
         for &(addr, value) in writes {
             assert_eq!(gm2.read_obj_from_addr::<u64>(addr).unwrap(), value);
         }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn snapshot_restore_legacy_packed_metadata_and_lz4() {
+        // Construct legacy metadata JSON/CBOR *without* the new `format` field to verify 100%
+        // backwards compatibility with snapshots produced before `MemorySnapshotFormat` existed.
+        #[derive(serde::Serialize)]
+        struct LegacyMemorySnapshotMetadata {
+            regions: Vec<MemoryRegionSnapshotMetadata>,
+            compressed: bool,
+        }
+
+        let regions = &[
+            (GuestAddress(0x0), 0x10000),
+            (GuestAddress(0x20000), 0x10000),
+        ];
+        let writes = &[
+            (GuestAddress(0x02000), 0x1111_2222_3333_4444u64),
+            (GuestAddress(0x25000), 0xAAAA_BBBB_CCCC_DDDDu64),
+        ];
+
+        let gm = GuestMemory::new(regions).unwrap();
+        for &(addr, value) in writes {
+            gm.write_obj_at_addr(value, addr).unwrap();
+        }
+
+        // 1. Legacy uncompressed packed metadata (no `format` field).
+        let mut packed_file = tempfile::tempfile().unwrap();
+        // SAFETY: no VM is running.
+        let metadata_any = unsafe { gm.snapshot(&mut packed_file, false).unwrap() };
+        let parsed: MemorySnapshotMetadata = AnySnapshot::from_any(metadata_any).unwrap();
+        let legacy_any = AnySnapshot::to_any(LegacyMemorySnapshotMetadata {
+            regions: parsed.regions,
+            compressed: false,
+        })
+        .unwrap();
+
+        let gm_restored = GuestMemory::new(regions).unwrap();
+        gm_restored
+            .write_obj_at_addr(0x9999u64, GuestAddress(0x0))
+            .unwrap();
+        packed_file.seek(SeekFrom::Start(0)).unwrap();
+        // SAFETY: no VM is running.
+        unsafe {
+            gm_restored
+                .restore(legacy_any.clone(), &mut packed_file)
+                .unwrap()
+        };
+        assert_eq!(
+            gm_restored
+                .read_obj_from_addr::<u64>(GuestAddress(0x0))
+                .unwrap(),
+            0
+        );
+        for &(addr, value) in writes {
+            assert_eq!(gm_restored.read_obj_from_addr::<u64>(addr).unwrap(), value);
+        }
+
+        // CoW restore must reject legacy packed snapshots clearly.
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            // SAFETY: no VM is running.
+            let err =
+                unsafe { gm_restored.restore_cow(legacy_any, &packed_file, false) }.unwrap_err();
+            assert!(
+                err.to_string().contains("uncompressed sparse snapshot"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // 2. LZ4-compressed packed snapshot via both `restore` and `restore_from_file`.
+        let mut lz4_file = tempfile::tempfile().unwrap();
+        // SAFETY: no VM is running.
+        let lz4_metadata = unsafe { gm.snapshot(&mut lz4_file, true).unwrap() };
+        let parsed_lz4: MemorySnapshotMetadata =
+            AnySnapshot::from_any(lz4_metadata.clone()).unwrap();
+        assert!(parsed_lz4.compressed);
+        assert_eq!(parsed_lz4.format, MemorySnapshotFormat::Packed);
+
+        let gm_lz4 = GuestMemory::new(regions).unwrap();
+        lz4_file.seek(SeekFrom::Start(0)).unwrap();
+        // SAFETY: no VM is running.
+        unsafe {
+            gm_lz4
+                .restore_from_file(lz4_metadata.clone(), &mut lz4_file)
+                .unwrap()
+        };
+        for &(addr, value) in writes {
+            assert_eq!(gm_lz4.read_obj_from_addr::<u64>(addr).unwrap(), value);
+        }
+        assert_eq!(
+            gm_lz4.read_obj_from_addr::<u64>(GuestAddress(0x0)).unwrap(),
+            0
+        );
+
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            // SAFETY: no VM is running.
+            assert!(unsafe { gm_lz4.restore_cow(lz4_metadata, &lz4_file, false) }.is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    fn snapshot_sparse_and_restore_copy_round_trip() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Regions include a guest physical address gap (between 0x100000 and 0x200000), holes at
+        // start/middle/end, and an all-hole trailing region.
+        let regions = &[
+            (GuestAddress(0x0), 0x10_0000),       // 1 MiB
+            (GuestAddress(0x20_0000), 0x10_0000), // 1 MiB (after 1 MiB GPA gap)
+            (GuestAddress(0x30_0000), 0x10_0000), // 1 MiB (all holes, trailing)
+        ];
+        let writes = &[
+            (GuestAddress(0x00_4000), 0x1111_1111_1111_1111u64),
+            (GuestAddress(0x0F_F000), 0x2222_2222_2222_2222u64),
+            (GuestAddress(0x25_0000), 0x3333_3333_3333_3333u64),
+        ];
+
+        let gm = GuestMemory::new(regions).unwrap();
+        for &(addr, value) in writes {
+            gm.write_obj_at_addr(value, addr).unwrap();
+        }
+
+        let mut sparse_file = tempfile::tempfile().unwrap();
+        // SAFETY: no VM is running.
+        let metadata_any = unsafe { gm.snapshot_sparse(&mut sparse_file).unwrap() };
+        let metadata: MemorySnapshotMetadata = AnySnapshot::from_any(metadata_any.clone()).unwrap();
+        assert_eq!(metadata.format, MemorySnapshotFormat::Sparse);
+        assert!(!metadata.compressed);
+
+        // Logical file length must equal total guest RAM size (3 MiB), while actual disk blocks
+        // allocated must remain sparse (much smaller than 3 MiB).
+        let file_meta = sparse_file.metadata().unwrap();
+        assert_eq!(file_meta.len(), 0x30_0000);
+        let allocated_bytes = file_meta.blocks() * 512;
+        assert!(
+            allocated_bytes < file_meta.len() / 2,
+            "expected sparse file on disk, got allocated={allocated_bytes} len={}",
+            file_meta.len()
+        );
+
+        // 1. Copy restore via seekable `restore_from_file`.
+        let gm_copy_file = GuestMemory::new(regions).unwrap();
+        gm_copy_file
+            .write_obj_at_addr(0xDEADu64, GuestAddress(0x30_0000))
+            .unwrap();
+        // SAFETY: no VM is running.
+        unsafe {
+            gm_copy_file
+                .restore_from_file(metadata_any.clone(), &mut sparse_file)
+                .unwrap()
+        };
+        assert_eq!(
+            gm_copy_file
+                .read_obj_from_addr::<u64>(GuestAddress(0x30_0000))
+                .unwrap(),
+            0
+        );
+        for &(addr, value) in writes {
+            assert_eq!(gm_copy_file.read_obj_from_addr::<u64>(addr).unwrap(), value);
+        }
+
+        // 2. Copy restore via streaming `Read` (`restore`).
+        let gm_copy_stream = GuestMemory::new(regions).unwrap();
+        gm_copy_stream
+            .write_obj_at_addr(0xBEEFu64, GuestAddress(0x0))
+            .unwrap();
+        sparse_file.seek(SeekFrom::Start(0)).unwrap();
+        // SAFETY: no VM is running.
+        unsafe {
+            gm_copy_stream
+                .restore(metadata_any, &mut sparse_file)
+                .unwrap()
+        };
+        assert_eq!(
+            gm_copy_stream
+                .read_obj_from_addr::<u64>(GuestAddress(0x0))
+                .unwrap(),
+            0
+        );
+        for &(addr, value) in writes {
+            assert_eq!(
+                gm_copy_stream.read_obj_from_addr::<u64>(addr).unwrap(),
+                value
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    fn restore_cow_isolation_and_resnapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_path = dir.path().join("mem");
+
+        let regions = &[
+            (GuestAddress(0x0), 0x40_0000),       // 4 MiB
+            (GuestAddress(0x80_0000), 0x20_0000), // 2 MiB after GPA hole
+        ];
+        let writes = &[
+            (GuestAddress(0x00_2000), 0xAAAA_0001_AAAA_0001u64),
+            (GuestAddress(0x10_0000), 0xBBBB_0002_BBBB_0002u64),
+            (GuestAddress(0x80_4000), 0xCCCC_0003_CCCC_0003u64),
+        ];
+
+        let gm_src = GuestMemory::new(regions).unwrap();
+        for &(addr, value) in writes {
+            gm_src.write_obj_at_addr(value, addr).unwrap();
+        }
+        let metadata_any = {
+            let mut f = File::create(&mem_path).unwrap();
+            // SAFETY: no VM is running.
+            unsafe { gm_src.snapshot_sparse(&mut f).unwrap() }
+        };
+        let original_bytes = std::fs::read(&mem_path).unwrap();
+
+        // Open read-only to prove CoW MAP_PRIVATE works with O_RDONLY and cannot touch disk.
+        let ro_file = File::open(&mem_path).unwrap();
+
+        let gm_a = GuestMemory::new(regions).unwrap();
+        // Simulate pre-restore boot writes (like Arch::build_vm) that must be replaced cleanly.
+        gm_a.write_obj_at_addr(0xBAD0_BAD0u64, GuestAddress(0x0))
+            .unwrap();
+        let host_ptr_before = gm_a.get_host_address(GuestAddress(0x0)).unwrap();
+        // SAFETY: no VM is running; single-process test.
+        unsafe {
+            gm_a.restore_cow(metadata_any.clone(), &ro_file, false)
+                .unwrap()
+        };
+        assert!(gm_a.has_private_mappings());
+        // Host VA must remain identical so KVM memslots stay valid.
+        assert_eq!(
+            gm_a.get_host_address(GuestAddress(0x0)).unwrap(),
+            host_ptr_before
+        );
+
+        let gm_b = GuestMemory::new(regions).unwrap();
+        // SAFETY: no VM is running; single-process test.
+        unsafe {
+            gm_b.restore_cow(metadata_any.clone(), &ro_file, true)
+                .unwrap()
+        };
+        assert!(gm_b.has_private_mappings());
+
+        // Both instances see identical snapshot data and zeroed holes (pre-restore boot write gone).
+        assert_eq!(
+            gm_a.read_obj_from_addr::<u64>(GuestAddress(0x0)).unwrap(),
+            0
+        );
+        assert_eq!(
+            gm_b.read_obj_from_addr::<u64>(GuestAddress(0x0)).unwrap(),
+            0
+        );
+        for &(addr, value) in writes {
+            assert_eq!(gm_a.read_obj_from_addr::<u64>(addr).unwrap(), value);
+            assert_eq!(gm_b.read_obj_from_addr::<u64>(addr).unwrap(), value);
+        }
+
+        // Mutate gm_a on both an existing data page and a previously-hole page.
+        gm_a.write_obj_at_addr(0x9999_8888_7777_6666u64, GuestAddress(0x00_2000))
+            .unwrap();
+        gm_a.write_obj_at_addr(0x5555_4444_3333_2222u64, GuestAddress(0x81_0000))
+            .unwrap();
+
+        // gm_a sees its own writes.
+        assert_eq!(
+            gm_a.read_obj_from_addr::<u64>(GuestAddress(0x00_2000))
+                .unwrap(),
+            0x9999_8888_7777_6666
+        );
+        assert_eq!(
+            gm_a.read_obj_from_addr::<u64>(GuestAddress(0x81_0000))
+                .unwrap(),
+            0x5555_4444_3333_2222
+        );
+
+        // gm_b is completely isolated.
+        assert_eq!(
+            gm_b.read_obj_from_addr::<u64>(GuestAddress(0x00_2000))
+                .unwrap(),
+            0xAAAA_0001_AAAA_0001
+        );
+        assert_eq!(
+            gm_b.read_obj_from_addr::<u64>(GuestAddress(0x81_0000))
+                .unwrap(),
+            0
+        );
+
+        // remove_range on gm_a zeroes gm_a without affecting gm_b or the snapshot file.
+        gm_a.remove_range(GuestAddress(0x10_0000), 0x1000).unwrap();
+        assert_eq!(
+            gm_a.read_obj_from_addr::<u64>(GuestAddress(0x10_0000))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            gm_b.read_obj_from_addr::<u64>(GuestAddress(0x10_0000))
+                .unwrap(),
+            0xBBBB_0002_BBBB_0002
+        );
+
+        // Snapshot file on disk must be byte-for-byte unchanged.
+        assert_eq!(std::fs::read(&mem_path).unwrap(), original_bytes);
+
+        // Re-snapshotting gm_a (which has MAP_PRIVATE mappings) must capture all private dirty
+        // pages AND untouched snapshot pages while omitting removed/hole pages.
+        let mut resnap_file = tempfile::tempfile().unwrap();
+        // SAFETY: no VM is running.
+        let resnap_meta = unsafe { gm_a.snapshot_sparse(&mut resnap_file).unwrap() };
+        let gm_c = GuestMemory::new(regions).unwrap();
+        // SAFETY: no VM is running.
+        unsafe {
+            gm_c.restore_from_file(resnap_meta, &mut resnap_file)
+                .unwrap()
+        };
+        assert_eq!(
+            gm_c.read_obj_from_addr::<u64>(GuestAddress(0x00_2000))
+                .unwrap(),
+            0x9999_8888_7777_6666
+        );
+        assert_eq!(
+            gm_c.read_obj_from_addr::<u64>(GuestAddress(0x10_0000))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            gm_c.read_obj_from_addr::<u64>(GuestAddress(0x80_4000))
+                .unwrap(),
+            0xCCCC_0003_CCCC_0003
+        );
+        assert_eq!(
+            gm_c.read_obj_from_addr::<u64>(GuestAddress(0x81_0000))
+                .unwrap(),
+            0x5555_4444_3333_2222
+        );
+    }
+
+    #[test]
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "android", target_os = "linux")
+    ))]
+    fn restore_cow_prefault_vs_lazy_smaps_rss() {
+        /// Reads the `Rss:` value (in KiB) for the VMA starting at `addr` from `/proc/self/smaps`.
+        fn vma_rss_kib(addr: usize) -> Option<usize> {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
+            let prefix = format!("{addr:x}-");
+            let mut in_vma = false;
+            for line in smaps.lines() {
+                if !in_vma {
+                    if line.starts_with(&prefix) {
+                        in_vma = true;
+                    }
+                } else if let Some(rest) = line.strip_prefix("Rss:") {
+                    let kib_str = rest.split_whitespace().next()?;
+                    return kib_str.parse::<usize>().ok();
+                } else if line.contains('-') && line.contains(" 00:") {
+                    break;
+                }
+            }
+            None
+        }
+
+        let region_size = 2 * 1024 * 1024; // 2 MiB
+        let regions = &[(GuestAddress(0x0), region_size as u64)];
+        let gm_src = GuestMemory::new(regions).unwrap();
+        // Populate 256 KiB (64 pages) with non-zero data.
+        let payload = vec![0x5Au8; 256 * 1024];
+        gm_src
+            .write_all_at_addr(&payload, GuestAddress(0x0))
+            .unwrap();
+
+        let mut sparse_file = tempfile::tempfile().unwrap();
+        // SAFETY: no VM is running.
+        let metadata_any = unsafe { gm_src.snapshot_sparse(&mut sparse_file).unwrap() };
+
+        // Lazy restore (prefault=false): PTEs are not populated during mmap.
+        let gm_lazy = GuestMemory::new(regions).unwrap();
+        // SAFETY: no VM is running.
+        unsafe {
+            gm_lazy
+                .restore_cow(metadata_any.clone(), &sparse_file, false)
+                .unwrap()
+        };
+        let lazy_addr = gm_lazy.get_host_address(GuestAddress(0x0)).unwrap() as usize;
+        let lazy_rss_before = vma_rss_kib(lazy_addr);
+
+        // Prefaulted restore (prefault=true): MAP_POPULATE populates PTEs immediately.
+        let gm_prefault = GuestMemory::new(regions).unwrap();
+        // SAFETY: no VM is running.
+        unsafe {
+            gm_prefault
+                .restore_cow(metadata_any, &sparse_file, true)
+                .unwrap()
+        };
+        let prefault_addr = gm_prefault.get_host_address(GuestAddress(0x0)).unwrap() as usize;
+        let prefault_rss = vma_rss_kib(prefault_addr);
+
+        if let (Some(lazy_kib), Some(prefault_kib)) = (lazy_rss_before, prefault_rss) {
+            assert_eq!(
+                lazy_kib, 0,
+                "lazy CoW restore should have 0 KiB RSS before guest accesses pages"
+            );
+            assert!(
+                prefault_kib >= 256,
+                "prefault CoW restore should populate at least 256 KiB RSS, got {prefault_kib} KiB"
+            );
+        }
+
+        // Verify lazy restore faults in exact bytes on demand.
+        let mut readback = vec![0u8; payload.len()];
+        gm_lazy
+            .read_exact_at_addr(&mut readback, GuestAddress(0x0))
+            .unwrap();
+        assert_eq!(readback, payload);
+        assert_eq!(
+            gm_lazy
+                .read_obj_from_addr::<u64>(GuestAddress(512 * 1024))
+                .unwrap(),
+            0
+        );
     }
 }

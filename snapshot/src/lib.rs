@@ -81,6 +81,31 @@ impl SnapshotWriter {
         })
     }
 
+    /// Returns true if this snapshot writer encrypts fragments.
+    pub fn is_encrypted(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// Creates an unencrypted snapshot fragment and returns the underlying `File` directly (for
+    /// seekable / sparse writes). Returns `Ok(None)` if encryption is enabled.
+    pub fn raw_fragment_file(&self, name: &str) -> Result<Option<File>> {
+        if self.key.is_some() {
+            return Ok(None);
+        }
+        let path = self.dir.join(name);
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| {
+                format!(
+                    "failed to create snapshot fragment {name:?} at {}",
+                    path.display()
+                )
+            })?;
+        Ok(Some(file))
+    }
+
     /// Creates a snapshot fragment and get access to the `Write` impl representing it.
     pub fn raw_fragment(&self, name: &str) -> Result<Box<dyn Write>> {
         self.raw_fragment_with_chunk_size(name, DEFAULT_ENCRYPTED_CHUNK_SIZE_BYTES)
@@ -182,6 +207,28 @@ impl SnapshotReader {
         })
     }
 
+    /// Returns true if this snapshot is encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// Opens an unencrypted snapshot fragment read-only and returns the underlying `File` directly
+    /// (for seekable reads or `MAP_PRIVATE` CoW mmap). Returns `Ok(None)` if the snapshot is
+    /// encrypted.
+    pub fn raw_fragment_file(&self, name: &str) -> Result<Option<File>> {
+        if self.key.is_some() {
+            return Ok(None);
+        }
+        let path = self.dir.join(name);
+        let file = File::open(&path).with_context(|| {
+            format!(
+                "failed to open snapshot fragment {name:?} at {}",
+                path.display()
+            )
+        })?;
+        Ok(Some(file))
+    }
+
     /// Gets access to a `Read` impl that represents a fragment.
     pub fn raw_fragment(&self, name: &str) -> Result<Box<dyn Read>> {
         let path = self.dir.join(name);
@@ -238,5 +285,53 @@ impl SnapshotReader {
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::io::Seek;
+    use std::io::SeekFrom;
+    use std::io::Write;
+
+    use super::*;
+
+    #[test]
+    fn raw_fragment_file_unencrypted_round_trip() {
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let snap_dir = std::env::temp_dir().join(format!(
+            "crosvm_snapshot_raw_fragment_file_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&snap_dir);
+        let _cleanup = CleanupDir(snap_dir.clone());
+
+        let writer = SnapshotWriter::new(snap_dir.clone(), false).unwrap();
+        assert!(!writer.is_encrypted());
+        {
+            let mut file = writer.raw_fragment_file("mem").unwrap().unwrap();
+            file.seek(SeekFrom::Start(4096)).unwrap();
+            file.write_all(b"sparse-data").unwrap();
+            file.set_len(8192).unwrap();
+        }
+
+        let reader = SnapshotReader::new(&snap_dir, false).unwrap();
+        assert!(!reader.is_encrypted());
+        let mut file = reader.raw_fragment_file("mem").unwrap().unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 8192);
+        file.seek(SeekFrom::Start(4096)).unwrap();
+        let mut buf = [0u8; 11];
+        file.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"sparse-data");
+
+        // Reader opens the fragment read-only, so writes must fail.
+        assert!(file.write_all(b"nope").is_err());
     }
 }

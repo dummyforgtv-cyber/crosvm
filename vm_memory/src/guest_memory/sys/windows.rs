@@ -46,7 +46,10 @@ impl MemoryRegion {
     ///
     /// For example, if there were three bytes and the second byte was a hole, the return would be
     /// `[1..2]` (in practice these are probably always at least page sized).
-    pub(crate) fn find_data_ranges(&self) -> anyhow::Result<Vec<std::ops::Range<usize>>> {
+    ///
+    /// # Safety
+    /// Caller must have exclusive access to guest memory (all vCPUs and devices stopped).
+    pub(crate) unsafe fn find_data_ranges(&self) -> anyhow::Result<Vec<std::ops::Range<usize>>> {
         Ok(vec![0..self.mapping.size()])
     }
 

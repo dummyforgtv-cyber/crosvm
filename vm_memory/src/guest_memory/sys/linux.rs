@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use std::sync::atomic::Ordering;
+
 use base::linux::FileDataIterator;
 use base::linux::MemfdSeals;
 use base::linux::MemoryMappingUnix;
@@ -46,14 +48,28 @@ impl GuestMemory {
     ///
     /// This feature is only available on Unix, where a MemoryMapping can remove a mapped range.
     pub fn remove_range(&self, addr: GuestAddress, count: u64) -> Result<()> {
+        let region = self
+            .regions
+            .iter()
+            .find(|region| region.contains_range(addr, count))
+            .ok_or(Error::InvalidGuestRange(addr, count))?;
+        let offset = addr.offset_from(region.guest_base) as usize;
+        if region.is_private.load(Ordering::Acquire) {
+            region
+                .mapping
+                .remove_private_range(offset, count as usize)
+                .map_err(|e| Error::MemoryAccess(addr, e))?;
+            if self.locked {
+                let _ = region.mapping.lock_on_fault(offset, count as usize);
+            }
+            if region.dontfork.load(Ordering::Acquire) {
+                let _ = region.mapping.use_dontfork();
+            }
+            return Ok(());
+        }
         // TODO: It is likely we could use fallocate for everything because, in the kernel,
         // MADV_REMOVE mostly just delegates to FALLOC_FL_PUNCH_HOLE internally.
         if self.use_punchhole_locked() {
-            let region = self
-                .regions
-                .iter()
-                .find(|region| region.contains_range(addr, count))
-                .ok_or(Error::InvalidGuestRange(addr, count))?;
             base::sys::linux::fallocate(
                 &region.shared_obj,
                 base::sys::linux::FallocateMode::PunchHole,
@@ -62,8 +78,8 @@ impl GuestMemory {
             )
             .map_err(Error::PunchHole)
         } else {
-            let (mapping, offset, _) = self.find_region(addr)?;
-            mapping
+            region
+                .mapping
                 .remove_range(offset, count as usize)
                 .map_err(|e| Error::MemoryAccess(addr, e))
         }
@@ -77,6 +93,7 @@ impl GuestMemory {
 
         for region in self.regions.iter() {
             if mem_policy.contains(MemoryPolicy::USE_HUGEPAGES) {
+                self.hugepages = true;
                 let ret = region.mapping.use_hugepages();
 
                 if let Err(err) = ret {
@@ -107,6 +124,7 @@ impl GuestMemory {
 
     pub fn use_dontfork(&self) -> anyhow::Result<()> {
         for region in self.regions.iter() {
+            region.dontfork.store(true, Ordering::Release);
             region.mapping.use_dontfork()?;
         }
         Ok(())
@@ -132,7 +150,17 @@ impl MemoryRegion {
     ///
     /// For example, if there were three bytes and the second byte was a hole, the return would be
     /// `[1..2]` (in practice these are probably always at least page sized).
-    pub(crate) fn find_data_ranges(&self) -> anyhow::Result<Vec<std::ops::Range<usize>>> {
+    ///
+    /// # Safety
+    /// Caller must have exclusive access to guest memory (all vCPUs and devices stopped).
+    #[deny(unsafe_op_in_unsafe_fn)]
+    pub(crate) unsafe fn find_data_ranges(&self) -> anyhow::Result<Vec<std::ops::Range<usize>>> {
+        if self.is_private.load(Ordering::Acquire) {
+            // For MAP_PRIVATE mappings, dirty anonymous pages are not reflected by SEEK_DATA on
+            // the backing file descriptor, so scan pages directly to find all non-zero ranges.
+            // SAFETY: Caller guarantees exclusive access to guest memory.
+            return Ok(unsafe { self.scan_nonzero_pages() });
+        }
         FileDataIterator::new(
             &self.shared_obj,
             self.obj_offset,
@@ -147,8 +175,47 @@ impl MemoryRegion {
         .collect()
     }
 
+    #[deny(unsafe_op_in_unsafe_fn)]
+    unsafe fn scan_nonzero_pages(&self) -> Vec<std::ops::Range<usize>> {
+        let page_size = base::pagesize();
+        let size = self.mapping.size();
+        let base_ptr = self.mapping.as_ptr();
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut offset = 0;
+
+        while offset < size {
+            let chunk_len = std::cmp::min(page_size, size - offset);
+            // SAFETY:
+            // `offset + chunk_len <= size`, `base_ptr` is valid for `size` bytes, and caller
+            // guarantees exclusive access to guest memory.
+            let page = unsafe { std::slice::from_raw_parts(base_ptr.add(offset), chunk_len) };
+            // SAFETY: Reinterpreting aligned byte slices as u64 for fast zero-checking is safe.
+            let (prefix, words, suffix) = unsafe { page.align_to::<u64>() };
+            let has_nonzero = prefix.iter().any(|&b| b != 0)
+                || words.iter().any(|&w| w != 0)
+                || suffix.iter().any(|&b| b != 0);
+            if has_nonzero {
+                if let Some(last) = ranges.last_mut() {
+                    if last.end == offset {
+                        last.end = offset + chunk_len;
+                    } else {
+                        ranges.push(offset..offset + chunk_len);
+                    }
+                } else {
+                    ranges.push(offset..offset + chunk_len);
+                }
+            }
+            offset += chunk_len;
+        }
+        ranges
+    }
+
     pub(crate) fn zero_range(&self, offset: usize, size: usize) -> anyhow::Result<()> {
-        self.mapping.remove_range(offset, size)?;
+        if self.is_private.load(Ordering::Acquire) {
+            self.mapping.remove_private_range(offset, size)?;
+        } else {
+            self.mapping.remove_range(offset, size)?;
+        }
         Ok(())
     }
 }

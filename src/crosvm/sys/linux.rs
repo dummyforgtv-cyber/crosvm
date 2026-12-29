@@ -2409,6 +2409,15 @@ fn run_vm(
         None
     };
 
+    if cfg.restore_mem_mode == vm_control::RestoreMemMode::Cow
+        && devices.iter().any(|(_, jail)| jail.is_some())
+    {
+        bail!(
+            "'restore-mem-mode=cow' cannot be used when any device runs in a forked jailed \
+             process because MAP_PRIVATE dirty pages are not shared across processes"
+        );
+    }
+
     let mut linux = Arch::build_vm(
         components,
         arch_memory_layout,
@@ -4246,6 +4255,10 @@ fn run_control(
             linux.vcpu_count,
             |image| linux.irq_chip.restore(image, linux.vcpu_count),
             /* require_encrypted= */ false,
+            vm_control::RestoreMemoryOptions {
+                mode: cfg.restore_mem_mode,
+                prefault: cfg.restore_prefault,
+            },
             &mut suspended_pvclock_state,
             &*linux.vm,
         )?;
