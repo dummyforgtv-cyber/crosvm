@@ -494,13 +494,6 @@ pub fn translate_vm_config(
                 ];
                 if let Some(ref id) = disk.id {
                     validate_no_nul_or_control(id, &format!("disks[{i}].id"))?;
-                    if id.len() <= 20 && id.is_ascii() {
-                        parts.push(format!("id={}", kv_escape(id)));
-                    } else {
-                        warnings.push(format!(
-                            "disks[{i}].id exceeds 20 ASCII chars; tracked in HTTP API only"
-                        ));
-                    }
                     if disk_indices
                         .insert(id.clone(), builtin_disk_index)
                         .is_some()
@@ -509,6 +502,15 @@ pub fn translate_vm_config(
                     }
                 } else {
                     disk_indices.insert(format!("_disk{builtin_disk_index}"), builtin_disk_index);
+                }
+                if let Some(ref serial) = disk.serial {
+                    validate_no_nul_or_control(serial, &format!("disks[{i}].serial"))?;
+                    if serial.len() > 20 || !serial.is_ascii() {
+                        return Err(TranslateError::Invalid(format!(
+                            "disks[{i}].serial must be at most 20 ASCII characters"
+                        )));
+                    }
+                    parts.push(format!("id={}", kv_escape(serial)));
                 }
                 if disk.num_queues > 1 {
                     parts.push("multiple-workers=true".to_string());
@@ -521,11 +523,6 @@ pub fn translate_vm_config(
                     warnings.push(format!(
                         "disks[{i}].queue_size={} ignored for built-in virtio-blk",
                         disk.queue_size
-                    ));
-                }
-                if disk.serial.is_some() {
-                    warnings.push(format!(
-                        "disks[{i}].serial ignored: use id for crosvm block identifier"
                     ));
                 }
                 if let Some(ref img_type) = disk.image_type {
@@ -929,7 +926,7 @@ mod tests {
                 "cmdline": "console=ttyS0"
             },
             "disks": [
-                {"path": "/disk0.raw", "id": "root", "readonly": false, "direct": true},
+                {"path": "/disk0.raw", "id": "00000000-0000-0000-0000-000000000001", "serial": "rootdisk", "readonly": false, "direct": true},
                 {"vhost_user": true, "vhost_socket": "/tmp/vu-blk.sock", "id": "vu0"},
                 {"path": "/disk1.raw", "id": "data", "readonly": true}
             ],
@@ -960,10 +957,26 @@ mod tests {
         )
         .unwrap();
 
-        // vhost-user disk does not increment built-in disk index
-        assert_eq!(translated.disk_indices.get("root"), Some(&0));
+        // vhost-user disk does not increment built-in disk index; arbitrary-length UUID `id` is
+        // tracked in the HTTP API while `serial` maps to crosvm's 20-byte `--block id=`.
+        assert_eq!(
+            translated
+                .disk_indices
+                .get("00000000-0000-0000-0000-000000000001"),
+            Some(&0)
+        );
         assert_eq!(translated.disk_indices.get("data"), Some(&1));
         assert!(!translated.disk_indices.contains_key("vu0"));
+        assert!(translated.run_args.windows(2).any(|w| w
+            == [
+                "--block",
+                "path=/disk0.raw,ro=false,direct=true,sparse=true,id=rootdisk"
+            ]));
+        assert!(translated.run_args.windows(2).any(|w| w
+            == [
+                "--block",
+                "path=/disk1.raw,ro=true,direct=false,sparse=true"
+            ]));
 
         assert!(translated
             .run_args
