@@ -41,6 +41,17 @@ use crate::IrqChipCap;
 use crate::IrqEventIndex;
 use crate::VcpuRunState;
 
+impl KvmKernelIrqChip {
+    pub(super) fn get_vcpu(&self, vcpu_id: usize) -> Result<Arc<hypervisor::kvm::KvmVcpu>> {
+        self.vcpus
+            .lock()
+            .get(vcpu_id)
+            .and_then(|v| v.as_ref())
+            .cloned()
+            .ok_or_else(|| Error::new(libc::ENOENT))
+    }
+}
+
 /// This IrqChip only works with Kvm so we only implement it for KvmVcpu.
 impl IrqChip for KvmKernelIrqChip {
     /// Add a vcpu to the irq chip.
@@ -164,18 +175,14 @@ impl IrqChip for KvmKernelIrqChip {
 
     /// Get the current MP state of the specified VCPU.
     fn get_mp_state(&self, vcpu_id: usize) -> Result<MPState> {
-        match self.vcpus.lock().get(vcpu_id) {
-            Some(Some(vcpu)) => Ok(MPState::from(&vcpu.get_mp_state()?)),
-            _ => Err(Error::new(libc::ENOENT)),
-        }
+        let vcpu = self.get_vcpu(vcpu_id)?;
+        Ok(MPState::from(&vcpu.get_mp_state()?))
     }
 
     /// Set the current MP state of the specified VCPU.
     fn set_mp_state(&self, vcpu_id: usize, state: &MPState) -> Result<()> {
-        match self.vcpus.lock().get(vcpu_id) {
-            Some(Some(vcpu)) => vcpu.set_mp_state(&kvm_mp_state::from(state)),
-            _ => Err(Error::new(libc::ENOENT)),
-        }
+        let vcpu = self.get_vcpu(vcpu_id)?;
+        vcpu.set_mp_state(&kvm_mp_state::from(state))
     }
 
     /// Finalize irqchip setup. Should be called once all devices have registered irq events and

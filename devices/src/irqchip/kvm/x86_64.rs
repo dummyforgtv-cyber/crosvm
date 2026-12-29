@@ -157,18 +157,14 @@ impl IrqChipX86_64 for KvmKernelIrqChip {
 
     /// Get the current state of the specified VCPU's local APIC
     fn get_lapic_state(&self, vcpu_id: usize) -> Result<LapicState> {
-        match self.vcpus.lock().get(vcpu_id) {
-            Some(Some(vcpu)) => Ok(LapicState::from(&vcpu.get_lapic()?)),
-            _ => Err(Error::new(libc::ENOENT)),
-        }
+        let vcpu = self.get_vcpu(vcpu_id)?;
+        Ok(LapicState::from(&vcpu.get_lapic()?))
     }
 
     /// Set the current state of the specified VCPU's local APIC
     fn set_lapic_state(&self, vcpu_id: usize, state: &LapicState) -> Result<()> {
-        match self.vcpus.lock().get(vcpu_id) {
-            Some(Some(vcpu)) => set_lapic_and_restore_irr(&self.vm, vcpu, state),
-            _ => Err(Error::new(libc::ENOENT)),
-        }
+        let vcpu = self.get_vcpu(vcpu_id)?;
+        set_lapic_and_restore_irr(&self.vm, &vcpu, state)
     }
 
     /// Get the lapic frequency in Hz
@@ -323,6 +319,15 @@ impl KvmSplitIrqChip {
 }
 
 impl KvmSplitIrqChip {
+    fn get_vcpu(&self, vcpu_id: usize) -> Result<Arc<KvmVcpu>> {
+        self.vcpus
+            .lock()
+            .get(vcpu_id)
+            .and_then(|v| v.as_ref())
+            .cloned()
+            .ok_or_else(|| Error::new(libc::ENOENT))
+    }
+
     /// Convenience function for determining which chips the supplied irq routes to.
     fn routes_to_chips(&self, irq: u32) -> Vec<(IrqSourceChip, u32)> {
         let mut chips = Vec::new();
@@ -637,18 +642,14 @@ impl IrqChip for KvmSplitIrqChip {
 
     /// Get the current MP state of the specified VCPU.
     fn get_mp_state(&self, vcpu_id: usize) -> Result<MPState> {
-        match self.vcpus.lock().get(vcpu_id) {
-            Some(Some(vcpu)) => Ok(MPState::from(&vcpu.get_mp_state()?)),
-            _ => Err(Error::new(libc::ENOENT)),
-        }
+        let vcpu = self.get_vcpu(vcpu_id)?;
+        Ok(MPState::from(&vcpu.get_mp_state()?))
     }
 
     /// Set the current MP state of the specified VCPU.
     fn set_mp_state(&self, vcpu_id: usize, state: &MPState) -> Result<()> {
-        match self.vcpus.lock().get(vcpu_id) {
-            Some(Some(vcpu)) => vcpu.set_mp_state(&kvm_mp_state::from(state)),
-            _ => Err(Error::new(libc::ENOENT)),
-        }
+        let vcpu = self.get_vcpu(vcpu_id)?;
+        vcpu.set_mp_state(&kvm_mp_state::from(state))
     }
 
     /// Finalize irqchip setup. Should be called once all devices have registered irq events and
@@ -789,18 +790,14 @@ impl IrqChipX86_64 for KvmSplitIrqChip {
 
     /// Get the current state of the specified VCPU's local APIC
     fn get_lapic_state(&self, vcpu_id: usize) -> Result<LapicState> {
-        match self.vcpus.lock().get(vcpu_id) {
-            Some(Some(vcpu)) => Ok(LapicState::from(&vcpu.get_lapic()?)),
-            _ => Err(Error::new(libc::ENOENT)),
-        }
+        let vcpu = self.get_vcpu(vcpu_id)?;
+        Ok(LapicState::from(&vcpu.get_lapic()?))
     }
 
     /// Set the current state of the specified VCPU's local APIC
     fn set_lapic_state(&self, vcpu_id: usize, state: &LapicState) -> Result<()> {
-        match self.vcpus.lock().get(vcpu_id) {
-            Some(Some(vcpu)) => set_lapic_and_restore_irr(&self.vm, vcpu, state),
-            _ => Err(Error::new(libc::ENOENT)),
-        }
+        let vcpu = self.get_vcpu(vcpu_id)?;
+        set_lapic_and_restore_irr(&self.vm, &vcpu, state)
     }
 
     /// Get the lapic frequency in Hz
