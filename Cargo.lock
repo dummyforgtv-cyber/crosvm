@@ -966,6 +966,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "crosvm_http_api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argh",
+ "balloon_control",
+ "base",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "swap",
+ "tempfile",
+ "thiserror 1.0.38",
+ "vm_control",
+]
+
+[[package]]
 name = "crunchy"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

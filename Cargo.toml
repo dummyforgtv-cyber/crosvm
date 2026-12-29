@@ -62,6 +62,7 @@ members = [
     "cros_tracing",
     "crosvm_cli",
     "crosvm_control",
+    "crosvm_http_api",
     "devices",
     "disk",
     "e2e_tests",
@@ -151,6 +152,7 @@ cros_fdt = { path = "cros_fdt" }
 cros_tracing = { path = "cros_tracing" }
 crosvm_cli = { path = "crosvm_cli" }
 crosvm_control = { path = "crosvm_control" }
+crosvm_http_api = { path = "crosvm_http_api" }
 crypto = { path = "vendor/generic/crypto", package = "crypto_generic" }
 data_model = { path = "common/data_model" }
 devices = { path = "devices" }
