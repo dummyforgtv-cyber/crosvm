@@ -307,6 +307,8 @@ pub enum Error {
     TranslatingVirtAddr,
     #[error("protected VMs not supported on x86_64")]
     UnsupportedProtectionType,
+    #[error("failed waiting for sandboxed devices to activate: {0}")]
+    WaitForDevices(anyhow::Error),
     #[error("single register write not supported on x86_64")]
     WriteRegIsUnsupported,
     #[error("error writing CPU registers {0}")]
@@ -1472,6 +1474,16 @@ impl arch::LinuxArch for X8664arch {
         for vcpu in vcpu_init.iter_mut() {
             vcpu.msrs = msrs.clone();
         }
+
+        // Complete deferred PCI config mappings in parallel and verify that every forked sandbox
+        // child finished minijail_enter() cleanly before starting vCPUs.
+        pci.lock()
+            .finalize_pci_config_mappings(&mut &*vm)
+            .map_err(|e| {
+                Error::CreatePciRoot(arch::DeviceRegistrationError::PciRootAddDevice(e))
+            })?;
+        io_bus.wait_for_devices().map_err(Error::WaitForDevices)?;
+        mmio_bus.wait_for_devices().map_err(Error::WaitForDevices)?;
 
         let mut vm_request_tubes = Vec::new();
         if let Some(req_tube) = vm_request_tube.take() {

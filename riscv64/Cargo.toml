@@ -10,6 +10,7 @@ gdb = ["gdbstub", "gdbstub_arch", "arch/gdb"]
 swap = ["swap/enable"]
 
 [dependencies]
+anyhow = { workspace = true }
 arch = { workspace = true }
 cros_fdt = { workspace = true }
 devices = { workspace = true }

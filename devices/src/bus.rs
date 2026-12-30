@@ -130,6 +130,29 @@ pub trait BusDevice: Send + Suspendable {
     fn init_pci_config_mapping(&mut self, shmem: &SharedMemory, base: usize, len: usize) -> bool {
         false
     }
+    /// Begins initializing a PCI config mapping asynchronously if supported by the device.
+    ///
+    /// Returns `Ok(Some(success))` if initialization completed synchronously, or `Ok(None)` if
+    /// initialization was started asynchronously and must be completed by calling
+    /// `finish_init_pci_config_mapping`.
+    fn start_init_pci_config_mapping(
+        &mut self,
+        shmem: &SharedMemory,
+        base: usize,
+        len: usize,
+    ) -> anyhow::Result<Option<bool>> {
+        Ok(Some(self.init_pci_config_mapping(shmem, base, len)))
+    }
+    /// Completes an asynchronous PCI config mapping initialization started by
+    /// `start_init_pci_config_mapping`.
+    fn finish_init_pci_config_mapping(&mut self) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Waits for any asynchronous device startup (such as a forked sandbox child entering its
+    /// minijail) to complete and verifies the device is ready to handle requests.
+    fn wait_for_activation(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Sets a register in the virtual config space. Only used by PCI.
     /// * `reg_idx` - The index of the config register to modify.
     /// * `value` - The value to be written.
@@ -518,6 +541,27 @@ impl Bus {
                     debug!("Wake on device: {}", dev.debug_label());
                     dev.wake_sync()
                         .with_context(|| format!("failed to wake {}", dev.debug_label()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for all devices on this bus to complete any asynchronous startup (such as forked
+    /// sandbox child initialization) and returns an error if any device failed to start.
+    pub fn wait_for_devices(&self) -> anyhow::Result<()> {
+        for device_entry in self.unique_devices() {
+            match device_entry {
+                BusDeviceEntry::OuterSync(dev) => {
+                    let dev = dev.lock();
+                    dev.wait_for_activation().with_context(|| {
+                        format!("failed to activate device {}", dev.debug_label())
+                    })?;
+                }
+                BusDeviceEntry::InnerSync(dev) => {
+                    dev.wait_for_activation().with_context(|| {
+                        format!("failed to activate device {}", dev.debug_label())
+                    })?;
                 }
             }
         }
@@ -1152,5 +1196,37 @@ mod tests {
         assert!(a.overlaps(0x13ff, 0x100));
         assert!(!a.overlaps(0x1400, 0x100));
         assert!(!a.overlaps(0xf00, 0x100));
+    }
+
+    #[test]
+    fn bus_wait_for_devices_propagates_failure() {
+        struct FailingActivationDevice {
+            should_fail: bool,
+        }
+        impl BusDevice for FailingActivationDevice {
+            fn debug_label(&self) -> String {
+                "failing-activation".to_owned()
+            }
+            fn device_id(&self) -> DeviceId {
+                vm_control::PlatformDeviceId::Cmos.into()
+            }
+            fn wait_for_activation(&self) -> anyhow::Result<()> {
+                if self.should_fail {
+                    Err(anyhow!("child exited during minijail_enter"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        impl Suspendable for FailingActivationDevice {}
+
+        let bus = Bus::new(BusType::Io);
+        let ok_dev = Arc::new(Mutex::new(FailingActivationDevice { should_fail: false }));
+        bus.insert(ok_dev, 0x10, 0x10).unwrap();
+        assert!(bus.wait_for_devices().is_ok());
+
+        let bad_dev = Arc::new(Mutex::new(FailingActivationDevice { should_fail: true }));
+        bus.insert(bad_dev, 0x20, 0x10).unwrap();
+        assert!(bus.wait_for_devices().is_err());
     }
 }

@@ -949,6 +949,9 @@ pub fn configure_pci_device(
             swap_controller,
         )
         .map_err(DeviceRegistrationError::ProxyDeviceCreation)?;
+        proxy
+            .wait_for_activation()
+            .map_err(DeviceRegistrationError::ProxyDeviceCreation)?;
         linux
             .pid_debug_label_map
             .insert(proxy.pid() as u32, proxy.debug_label());
@@ -1094,6 +1097,10 @@ pub fn assign_pci_addresses(
 }
 
 /// Creates a root PCI device for use by this Vm.
+///
+/// PCI config MMIO mappings are deferred so device forks can run back-to-back without blocking on
+/// child `minijail_enter()` or creating parent RW `SharedMemory` mappings before all forks finish.
+/// Callers MUST invoke `PciRoot::finalize_pci_config_mappings` before starting vCPUs.
 pub fn generate_pci_root(
     mut devices: Vec<(Box<dyn PciDevice>, Option<Minijail>)>,
     irq_chip: &dyn IrqChip,
@@ -1102,7 +1109,7 @@ pub fn generate_pci_root(
     mmio_register_bit_num: usize,
     io_bus: Arc<Bus>,
     resources: &mut SystemAllocator,
-    mut vm: &dyn Vm,
+    vm: &dyn Vm,
     max_irqs: usize,
     vcfg_base: Option<u64>,
     #[cfg(feature = "swap")] swap_controller: &mut Option<swap::SwapController>,
@@ -1137,15 +1144,13 @@ pub fn generate_pci_root(
         &mut devices,
     )?;
 
-    let mut root = PciRoot::new(
-        vm,
+    let mut root = PciRoot::new_deferred(
         Arc::downgrade(&mmio_bus),
         mmio_base,
         mmio_register_bit_num,
         Arc::downgrade(&io_bus),
         root_bus,
-    )
-    .map_err(DeviceRegistrationError::CreateRoot)?;
+    );
     #[cfg_attr(windows, allow(unused_mut))]
     let mut pid_labels = BTreeMap::new();
 
@@ -1300,7 +1305,7 @@ pub fn generate_pci_root(
             device.on_sandboxed();
             Arc::new(Mutex::new(device))
         };
-        root.add_device(address, arced_dev.clone(), &mut vm)
+        root.add_device_deferred(address, arced_dev.clone())
             .map_err(DeviceRegistrationError::PciRootAddDevice)?;
         for range in &ranges {
             mmio_bus

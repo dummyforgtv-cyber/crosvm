@@ -156,6 +156,8 @@ pub enum Error {
     Unsupported,
     #[error("failed to initialize VCPU: {0}")]
     VcpuInit(base::Error),
+    #[error("failed waiting for sandboxed devices to activate: {0}")]
+    WaitForDevices(anyhow::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -428,6 +430,15 @@ impl arch::LinuxArch for Riscv64 {
             VcpuInitRiscv64::new(GuestAddress(fdt_offset + RISCV64_PHYS_MEM_START));
             vcpu_count
         ];
+
+        pci_root
+            .lock()
+            .finalize_pci_config_mappings(&mut &*vm)
+            .map_err(|e| {
+                Error::CreatePciRoot(arch::DeviceRegistrationError::PciRootAddDevice(e))
+            })?;
+        io_bus.wait_for_devices().map_err(Error::WaitForDevices)?;
+        mmio_bus.wait_for_devices().map_err(Error::WaitForDevices)?;
 
         Ok(RunnableLinuxVm {
             vm,
