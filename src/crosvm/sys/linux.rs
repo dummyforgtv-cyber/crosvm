@@ -4056,17 +4056,16 @@ fn run_control(
     let (vcpu_pid_tid_sender, vcpu_pid_tid_receiver) = mpsc::channel();
     for ((cpu_id, vcpu), vcpu_init) in vcpus.into_iter().enumerate().zip(linux.vcpu_init.drain(..))
     {
-        let vcpu_cgroup_file: Option<File>;
-        if let Some(cgroup_file) = &vcpu_cgroup_tasks_file {
-            vcpu_cgroup_file = Some(cgroup_file.try_clone().unwrap())
-        } else if !cfg.cpu_freq_domains.is_empty() {
-            vcpu_cgroup_file = Some(
-                (vcpu_cgroup_v2_files.remove(&cpu_id).unwrap())
+        let vcpu_cgroup_file = if let Some(cgroup_file) = &vcpu_cgroup_tasks_file {
+            Some(
+                cgroup_file
                     .try_clone()
-                    .unwrap(),
+                    .context("failed to clone vcpu cgroup tasks file")?,
             )
+        } else if !cfg.cpu_freq_domains.is_empty() {
+            Some(vcpu_cgroup_v2_files.remove(&cpu_id).unwrap())
         } else {
-            vcpu_cgroup_file = None
+            None
         };
 
         let (to_vcpu_channel, from_main_channel) = mpsc::channel();
@@ -4126,13 +4125,7 @@ fn run_control(
             cfg.core_scheduling,
             cfg.per_vm_core_scheduling,
             cpu_config,
-            match vcpu_cgroup_file {
-                None => None,
-                Some(ref f) => Some(
-                    f.try_clone()
-                        .context("failed to clone vcpu cgroup tasks file")?,
-                ),
-            },
+            vcpu_cgroup_file,
             #[cfg(target_arch = "x86_64")]
             bus_lock_ratelimit_ctrl,
             run_mode,
