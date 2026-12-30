@@ -160,6 +160,11 @@ pub struct PciRoot {
     /// pcie enhanced configuration access mmio base
     pcie_cfg_mmio: Option<u64>,
     pci_mmio_state: PciRootMmioState,
+    /// Whether `root_configuration` has had its MMIO config mapping initialized.
+    root_mapping_initialized: bool,
+    /// PCI device addresses added via `add_device_deferred` whose MMIO config mappings and
+    /// activation checks have not yet been finalized.
+    pending_mmio_mappings: Vec<PciAddress>,
 }
 
 const PCI_DEVICE_ID_INTEL_82441: u16 = 0x1237;
@@ -194,7 +199,26 @@ impl PciRoot {
                 &mut vm,
             )
             .context("failed to set up root configuration mapping")?;
+        root.root_mapping_initialized = true;
         Ok(root)
+    }
+
+    /// Create an empty PCI root bus without setting up MMIO config space mappings yet.
+    ///
+    /// Callers using `new_deferred` and `add_device_deferred` MUST call
+    /// `finalize_pci_config_mappings` before starting vCPUs so that PCI config space mappings are
+    /// initialized and any asynchronously-forked proxy devices are verified to have started.
+    pub fn new_deferred(
+        mmio_bus: Weak<Bus>,
+        mmio_base: GuestAddress,
+        mmio_register_bit_num: usize,
+        io_bus: Weak<Bus>,
+        root_bus: Arc<Mutex<PciBus>>,
+    ) -> Self {
+        // mmio_mappings's implementation assumes each device's mmio registers
+        // can fit on a single page. Always true given existing specs.
+        assert!(base::pagesize() >= (1 << mmio_register_bit_num));
+        Self::create_for_test(mmio_bus, mmio_base, mmio_register_bit_num, io_bus, root_bus)
     }
 
     fn create_for_test(
@@ -228,6 +252,8 @@ impl PciRoot {
                 base: mmio_base,
                 register_bit_num: mmio_register_bit_num,
             },
+            root_mapping_initialized: false,
+            pending_mmio_mappings: Vec::new(),
         }
     }
 
@@ -293,6 +319,189 @@ impl PciRoot {
         }
 
         self.root_bus.lock().add_child_device(address)
+    }
+
+    /// Add a `device` to this root PCI bus without immediately setting up its PCI config MMIO
+    /// mapping.
+    ///
+    /// Deferring `setup_mapping` avoids creating read-write PCI config `SharedMemory` mappings in
+    /// the parent process before all sandboxed devices have forked, and allows
+    /// `InitPciConfigMapping` IPC roundtrips to be pipelined across all devices in
+    /// `finalize_pci_config_mappings`.
+    pub fn add_device_deferred(
+        &mut self,
+        address: PciAddress,
+        device: Arc<Mutex<dyn BusDevice>>,
+    ) -> Result<(), Error> {
+        // Ignore attempt to replace PCI Root host bridge.
+        if !address.is_root() {
+            self.devices.insert(address, device);
+            self.pending_mmio_mappings.push(address);
+        }
+
+        self.root_bus.lock().add_child_device(address)
+    }
+
+    /// Completes deferred PCI config MMIO mapping setup and verifies activation for all devices
+    /// added via `add_device_deferred`.
+    ///
+    /// Requests are pipelined in two phases: all `InitPciConfigMapping` commands are sent first so
+    /// sandboxed child processes can execute in parallel, then all responses and activation checks
+    /// are collected before registering the read-only guest memory regions and syncing
+    /// multifunction device bits.
+    pub fn finalize_pci_config_mappings(
+        &mut self,
+        mapper: &mut (impl PciMmioMapper + ?Sized),
+    ) -> Result<(), Error> {
+        if !self.root_mapping_initialized {
+            self.pci_mmio_state
+                .setup_mapping(
+                    &PciAddress::new(0, 0, 0, 0).unwrap(),
+                    &mut self.root_configuration,
+                    mapper,
+                )
+                .map_err(Error::MmioSetup)?;
+            self.root_mapping_initialized = true;
+        }
+
+        let pending = std::mem::take(&mut self.pending_mmio_mappings);
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        let use_readonly_mapping = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+            && mapper.supports_readonly_mapping();
+
+        if !use_readonly_mapping {
+            // Still verify that every proxied device finished startup cleanly.
+            for address in &pending {
+                if let Some(device) = self.devices.get(address) {
+                    device
+                        .lock()
+                        .wait_for_activation()
+                        .map_err(Error::MmioSetup)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let pagesize = base::pagesize();
+        // Track pages newly created during this batch so we map them into the VM only after every
+        // device sharing the page has succeeded.
+        let mut newly_created_pages: Vec<u32> = Vec::new();
+        // Per-device state: Some((mmio_mapping_num, start_result)) where start_result is
+        // Some(bool) if completed synchronously or None if an async reply is in flight.
+        let mut in_flight: Vec<(PciAddress, Option<(u32, Option<bool>)>)> =
+            Vec::with_capacity(pending.len());
+
+        // Phase 1: Allocate shmem pages and dispatch all InitPciConfigMapping requests without
+        // blocking on child responses.
+        for address in &pending {
+            let Some(device) = self.devices.get(address) else {
+                continue;
+            };
+
+            let offset = address.to_config_address(0, self.pci_mmio_state.register_bit_num);
+            let mmio_mapping_num = offset / pagesize as u32;
+            let shmem_opt = match self.pci_mmio_state.mappings.entry(mmio_mapping_num) {
+                BTreeMapEntry::Vacant(e) => {
+                    let shmem = SharedMemory::new(
+                        format!("{mmio_mapping_num:04x}_pci_cfg_mapping"),
+                        pagesize as u64,
+                    )
+                    .context("failed to create shmem")
+                    .map_err(Error::MmioSetup)?;
+                    let mapping = MemoryMappingBuilder::new(pagesize)
+                        .from_shared_memory(&shmem)
+                        .protection(Protection::read_write())
+                        .build()
+                        .context("failed to map shmem")
+                        .map_err(Error::MmioSetup)?;
+                    let (shmem, _) = e.insert(Some((shmem, mapping))).as_ref().unwrap();
+                    newly_created_pages.push(mmio_mapping_num);
+                    Some(shmem)
+                }
+                BTreeMapEntry::Occupied(e) => e.into_mut().as_ref().map(|(shmem, _)| shmem),
+            };
+
+            if let Some(shmem) = shmem_opt {
+                let res = device
+                    .lock()
+                    .start_init_pci_config_mapping(
+                        shmem,
+                        offset as usize % pagesize,
+                        1 << self.pci_mmio_state.register_bit_num,
+                    )
+                    .map_err(Error::MmioSetup)?;
+                in_flight.push((*address, Some((mmio_mapping_num, res))));
+            } else {
+                // Another device sharing the page already opted out of mapped mmio.
+                in_flight.push((*address, None));
+            }
+        }
+
+        // Phase 2: Collect all activation checks and InitPciConfigMapping responses.
+        for (address, mapping_state) in in_flight {
+            let Some(device) = self.devices.get(&address) else {
+                continue;
+            };
+            match mapping_state {
+                Some((mmio_mapping_num, None)) => {
+                    let success = device
+                        .lock()
+                        .finish_init_pci_config_mapping()
+                        .map_err(Error::MmioSetup)?;
+                    if !success {
+                        self.pci_mmio_state.mappings.insert(mmio_mapping_num, None);
+                    }
+                }
+                Some((mmio_mapping_num, Some(success))) => {
+                    device
+                        .lock()
+                        .wait_for_activation()
+                        .map_err(Error::MmioSetup)?;
+                    if !success {
+                        self.pci_mmio_state.mappings.insert(mmio_mapping_num, None);
+                    }
+                }
+                None => {
+                    device
+                        .lock()
+                        .wait_for_activation()
+                        .map_err(Error::MmioSetup)?;
+                }
+            }
+        }
+
+        // Register newly created pages with the hypervisor if all devices on the page succeeded.
+        for mmio_mapping_num in newly_created_pages {
+            if let Some(Some((shmem, _))) = self.pci_mmio_state.mappings.get(&mmio_mapping_num) {
+                let mmio_address = self
+                    .pci_mmio_state
+                    .base
+                    .unchecked_add(mmio_mapping_num as u64 * pagesize as u64);
+                if let Err(e) = mapper.add_mapping(mmio_address, shmem) {
+                    error!("Failed to map mmio page; {:?}", e);
+                }
+            }
+        }
+
+        // Sync multifunction device bits for every slot that has non-zero functions.
+        for address in &pending {
+            if self.num_multifunction_device(address) > 0 {
+                for i in 0..8 {
+                    self.pci_mmio_state.set_mfd_bit(
+                        &PciAddress {
+                            func: i,
+                            ..*address
+                        },
+                        true,
+                    );
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn sync_multifunction_bit_to_mmio_mappings(&mut self, address: &PciAddress, on_add: bool) {
@@ -1085,5 +1294,301 @@ mod tests {
             &mut config_address,
         );
         assert_eq!(config_address, [0x44, 0x33, 0xAA, 0x55]);
+    }
+
+    struct MockMapper {
+        supports_readonly: bool,
+        mapped_addrs: Vec<GuestAddress>,
+    }
+
+    impl PciMmioMapper for MockMapper {
+        fn supports_readonly_mapping(&self) -> bool {
+            self.supports_readonly
+        }
+
+        fn add_mapping(
+            &mut self,
+            addr: GuestAddress,
+            _shmem: &SharedMemory,
+        ) -> anyhow::Result<u32> {
+            self.mapped_addrs.push(addr);
+            Ok(self.mapped_addrs.len() as u32)
+        }
+    }
+
+    struct PipelinedMockDevice {
+        label: String,
+        events: Arc<Mutex<Vec<String>>>,
+        async_mode: bool,
+        mapping_success: bool,
+        fail_activation: bool,
+        pending_mapping: Option<(SharedMemory, usize)>,
+    }
+
+    impl BusDevice for PipelinedMockDevice {
+        fn debug_label(&self) -> String {
+            self.label.clone()
+        }
+
+        fn device_id(&self) -> DeviceId {
+            PciId::new(0, 0).into()
+        }
+
+        fn start_init_pci_config_mapping(
+            &mut self,
+            shmem: &SharedMemory,
+            base: usize,
+            _len: usize,
+        ) -> anyhow::Result<Option<bool>> {
+            self.events.lock().push(format!("start:{}", self.label));
+            if self.async_mode {
+                self.pending_mapping = Some((shmem.try_clone()?, base));
+                Ok(None)
+            } else {
+                Ok(Some(self.mapping_success))
+            }
+        }
+
+        fn finish_init_pci_config_mapping(&mut self) -> anyhow::Result<bool> {
+            self.events.lock().push(format!("finish:{}", self.label));
+            if self.fail_activation {
+                anyhow::bail!("simulated startup crash in {}", self.label);
+            }
+            if let Some((shmem, base)) = self.pending_mapping.take() {
+                let mapping = MemoryMappingBuilder::new(base::pagesize())
+                    .from_shared_memory(&shmem)
+                    .protection(Protection::read_write())
+                    .build()?;
+                // Initialize header type byte to 0 so MFD bit syncing can be verified.
+                let reg_offset = base + (HEADER_TYPE_REG * 4) + HEADER_TYPE_REG_OFFSET;
+                mapping.write_obj_volatile(0u8, reg_offset)?;
+            }
+            Ok(self.mapping_success)
+        }
+
+        fn wait_for_activation(&self) -> anyhow::Result<()> {
+            if self.fail_activation {
+                anyhow::bail!("simulated startup crash in {}", self.label);
+            }
+            Ok(())
+        }
+    }
+
+    impl Suspendable for PipelinedMockDevice {}
+
+    #[test]
+    fn finalize_pci_config_mappings_pipelines_start_before_finish() {
+        let io_bus = Arc::new(Bus::new(BusType::Io));
+        let mmio_bus = Arc::new(Bus::new(BusType::Mmio));
+        let root_bus = Arc::new(Mutex::new(PciBus::new(0, 0, false)));
+        let base_addr = GuestAddress(0xe000_0000);
+        let mut root = PciRoot::new_deferred(
+            Arc::downgrade(&mmio_bus),
+            base_addr,
+            12,
+            Arc::downgrade(&io_bus),
+            root_bus,
+        );
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let dev1 = Arc::new(Mutex::new(PipelinedMockDevice {
+            label: "dev1".to_owned(),
+            events: events.clone(),
+            async_mode: true,
+            mapping_success: true,
+            fail_activation: false,
+            pending_mapping: None,
+        }));
+        let dev2 = Arc::new(Mutex::new(PipelinedMockDevice {
+            label: "dev2".to_owned(),
+            events: events.clone(),
+            async_mode: true,
+            mapping_success: true,
+            fail_activation: false,
+            pending_mapping: None,
+        }));
+
+        root.add_device_deferred(PciAddress::new(0, 0, 1, 0).unwrap(), dev1)
+            .unwrap();
+        root.add_device_deferred(PciAddress::new(0, 0, 2, 0).unwrap(), dev2)
+            .unwrap();
+
+        // No mappings or IPC calls should have happened before finalize.
+        assert!(root.pci_mmio_state.mappings.is_empty());
+        assert!(events.lock().is_empty());
+
+        let mut mapper = MockMapper {
+            supports_readonly: true,
+            mapped_addrs: Vec::new(),
+        };
+        root.finalize_pci_config_mappings(&mut mapper).unwrap();
+
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            assert_eq!(
+                *events.lock(),
+                vec!["start:dev1", "start:dev2", "finish:dev1", "finish:dev2"]
+            );
+            // Root (00:00.0) + dev1 (00:01.0) + dev2 (00:02.0) => 3 distinct pages at 12-bit stride.
+            assert_eq!(mapper.mapped_addrs.len(), 3);
+        }
+    }
+
+    #[test]
+    fn finalize_pci_config_mappings_propagates_activation_failure() {
+        for supports_readonly in [true, false] {
+            let io_bus = Arc::new(Bus::new(BusType::Io));
+            let mmio_bus = Arc::new(Bus::new(BusType::Mmio));
+            let root_bus = Arc::new(Mutex::new(PciBus::new(0, 0, false)));
+            let mut root = PciRoot::new_deferred(
+                Arc::downgrade(&mmio_bus),
+                GuestAddress(0xe000_0000),
+                12,
+                Arc::downgrade(&io_bus),
+                root_bus,
+            );
+
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let failing_dev = Arc::new(Mutex::new(PipelinedMockDevice {
+                label: "broken".to_owned(),
+                events,
+                async_mode: true,
+                mapping_success: true,
+                fail_activation: true,
+                pending_mapping: None,
+            }));
+            root.add_device_deferred(PciAddress::new(0, 0, 1, 0).unwrap(), failing_dev)
+                .unwrap();
+
+            let mut mapper = MockMapper {
+                supports_readonly,
+                mapped_addrs: Vec::new(),
+            };
+            assert!(
+                root.finalize_pci_config_mappings(&mut mapper).is_err(),
+                "expected failure for supports_readonly={supports_readonly}"
+            );
+        }
+    }
+
+    #[test]
+    fn finalize_pci_config_mappings_syncs_mfd_bit_for_three_functions() {
+        if cfg!(not(any(target_arch = "x86_64", target_arch = "aarch64"))) {
+            return;
+        }
+        let io_bus = Arc::new(Bus::new(BusType::Io));
+        let mmio_bus = Arc::new(Bus::new(BusType::Mmio));
+        let root_bus = Arc::new(Mutex::new(PciBus::new(0, 0, false)));
+        let mut root = PciRoot::new_deferred(
+            Arc::downgrade(&mmio_bus),
+            GuestAddress(0xe000_0000),
+            12,
+            Arc::downgrade(&io_bus),
+            root_bus,
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        for func in 0..3u32 {
+            let dev = Arc::new(Mutex::new(PipelinedMockDevice {
+                label: format!("fn{func}"),
+                events: events.clone(),
+                async_mode: true,
+                mapping_success: true,
+                fail_activation: false,
+                pending_mapping: None,
+            }));
+            root.add_device_deferred(PciAddress::new(0, 0, 1, func).unwrap(), dev)
+                .unwrap();
+        }
+
+        let mut mapper = MockMapper {
+            supports_readonly: true,
+            mapped_addrs: Vec::new(),
+        };
+        root.finalize_pci_config_mappings(&mut mapper).unwrap();
+
+        let pagesize = base::pagesize();
+        for func in 0..3u32 {
+            let addr = PciAddress::new(0, 0, 1, func).unwrap();
+            let offset = addr.to_config_address(0, 12);
+            let page_num = offset / pagesize as u32;
+            let (_, mapping) = root
+                .pci_mmio_state
+                .mappings
+                .get(&page_num)
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            let reg_offset =
+                (offset as usize % pagesize) + (HEADER_TYPE_REG * 4) + HEADER_TYPE_REG_OFFSET;
+            let header_type = mapping.read_obj::<u8>(reg_offset).unwrap();
+            assert_ne!(
+                header_type & HEADER_TYPE_MULTIFUNCTION_MASK,
+                0,
+                "MFD bit not set for func {func}"
+            );
+        }
+    }
+
+    #[test]
+    fn finalize_pci_config_mappings_skips_page_mapping_if_any_device_declines() {
+        if cfg!(not(any(target_arch = "x86_64", target_arch = "aarch64"))) {
+            return;
+        }
+        let io_bus = Arc::new(Bus::new(BusType::Io));
+        let mmio_bus = Arc::new(Bus::new(BusType::Mmio));
+        let root_bus = Arc::new(Mutex::new(PciBus::new(0, 0, false)));
+        // With 8-bit register stride (256B per function), dev 2 func 0 and func 1 share page 0 on
+        // 4KiB hosts (or dev 16 func 0 and func 1 share page 1). Put them on page 1 so they do
+        // not share a page with root_configuration (00:00.0).
+        let base_addr = GuestAddress(0x1_0000);
+        let mut root = PciRoot::new_deferred(
+            Arc::downgrade(&mmio_bus),
+            base_addr,
+            8,
+            Arc::downgrade(&io_bus),
+            root_bus,
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        // Device 2, func 0 and func 1 => offsets 0x1000 and 0x1100 (same 4KiB page 1).
+        let dev_ok = Arc::new(Mutex::new(PipelinedMockDevice {
+            label: "ok".to_owned(),
+            events: events.clone(),
+            async_mode: false,
+            mapping_success: true,
+            fail_activation: false,
+            pending_mapping: None,
+        }));
+        let dev_decline = Arc::new(Mutex::new(PipelinedMockDevice {
+            label: "decline".to_owned(),
+            events,
+            async_mode: false,
+            mapping_success: false,
+            fail_activation: false,
+            pending_mapping: None,
+        }));
+        let addr_ok = PciAddress::new(0, 0, 2, 0).unwrap();
+        let addr_decline = PciAddress::new(0, 0, 2, 1).unwrap();
+        root.add_device_deferred(addr_ok, dev_ok).unwrap();
+        root.add_device_deferred(addr_decline, dev_decline).unwrap();
+
+        let mut mapper = MockMapper {
+            supports_readonly: true,
+            mapped_addrs: Vec::new(),
+        };
+        root.finalize_pci_config_mappings(&mut mapper).unwrap();
+
+        let shared_page = addr_ok.to_config_address(0, 8) / base::pagesize() as u32;
+        if shared_page != 0 {
+            let shared_addr = base_addr.unchecked_add(shared_page as u64 * base::pagesize() as u64);
+            assert!(
+                !mapper.mapped_addrs.contains(&shared_addr),
+                "shared page should not be mapped when a device declines"
+            );
+        }
+        assert!(root
+            .pci_mmio_state
+            .mappings
+            .get(&shared_page)
+            .unwrap()
+            .is_none());
     }
 }
