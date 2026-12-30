@@ -226,7 +226,7 @@ pub fn dirty_log_bitmap_size(size: usize) -> usize {
 }
 
 pub struct Kvm {
-    kvm: SafeDescriptor,
+    kvm: Arc<SafeDescriptor>,
     vcpu_mmap_size: usize,
 }
 
@@ -269,7 +269,7 @@ impl Kvm {
         let vcpu_mmap_size = res as usize;
 
         Ok(Kvm {
-            kvm,
+            kvm: Arc::new(kvm),
             vcpu_mmap_size,
         })
     }
@@ -289,7 +289,7 @@ impl AsRawDescriptor for Kvm {
 impl Hypervisor for Kvm {
     fn try_clone(&self) -> Result<Self> {
         Ok(Kvm {
-            kvm: self.kvm.try_clone()?,
+            kvm: Arc::clone(&self.kvm),
             vcpu_mmap_size: self.vcpu_mmap_size,
         })
     }
@@ -322,7 +322,7 @@ struct KvmVmCaps {
 pub struct KvmVm {
     kvm: Kvm,
     // Keep before guest_mem and mem_regions: the VM fd must close before memory is unmapped.
-    vm: SafeDescriptor,
+    vm: Arc<SafeDescriptor>,
     guest_mem: GuestMemory,
     mem_regions: Mutex<BTreeMap<MemSlot, Box<dyn MappedRegion>>>,
     /// A min heap of MemSlot numbers that were used and then removed and can now be re-used
@@ -352,7 +352,7 @@ impl KvmVm {
         let vm_descriptor = unsafe { SafeDescriptor::from_raw_descriptor(ret) };
         let mut vm = KvmVm {
             kvm: kvm.try_clone()?,
-            vm: vm_descriptor,
+            vm: Arc::new(vm_descriptor),
             guest_mem,
             mem_regions: Default::default(),
             mem_slot_gaps: Default::default(),
@@ -417,7 +417,7 @@ impl KvmVm {
             #[cfg(target_arch = "x86_64")]
             kvm: self.kvm.try_clone()?,
             #[cfg(not(target_arch = "riscv64"))]
-            vm: self.vm.try_clone()?,
+            vm: Arc::clone(&self.vm),
             vcpu,
             id,
             cap_kvmclock_ctrl: self.caps.kvmclock_ctrl,
@@ -1030,7 +1030,7 @@ pub struct KvmVcpu {
     #[cfg(target_arch = "x86_64")]
     kvm: Kvm,
     #[cfg(not(target_arch = "riscv64"))]
-    vm: SafeDescriptor,
+    vm: Arc<SafeDescriptor>,
     vcpu: File,
     id: usize,
     cap_kvmclock_ctrl: bool,
