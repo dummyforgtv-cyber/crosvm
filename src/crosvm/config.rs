@@ -868,6 +868,7 @@ pub struct Config {
     pub nested: NestedConfig,
     #[cfg(windows)]
     pub net_vhost_user_tube: Option<Tube>,
+    pub no_default_serial: bool,
     pub no_i8042: bool,
     pub no_pmu: bool,
     pub no_rtc: bool,
@@ -1105,6 +1106,7 @@ impl Default for Config {
             nested: NestedConfig::default(),
             #[cfg(windows)]
             net_vhost_user_tube: None,
+            no_default_serial: false,
             no_i8042: false,
             no_pmu: false,
             no_rtc: false,
@@ -1384,13 +1386,15 @@ pub fn validate_config(cfg: &mut Config) -> std::result::Result<(), String> {
             ) if ports.iter().flatten().any(|p| p.stdin)
         )
     });
-    set_default_serial_parameters(
-        &mut cfg.serial_parameters,
-        cfg.vhost_user
-            .iter()
-            .any(|opt| opt.type_ == DeviceType::Console),
-        multiport_uses_stdin,
-    );
+    if !cfg.no_default_serial {
+        set_default_serial_parameters(
+            &mut cfg.serial_parameters,
+            cfg.vhost_user
+                .iter()
+                .any(|opt| opt.type_ == DeviceType::Console),
+            multiport_uses_stdin,
+        );
+    }
 
     for mapping in cfg
         .file_backed_mappings_mmio
@@ -2142,6 +2146,36 @@ mod tests {
         assert!(!com1_stdin("type=stdout,stdin"));
         assert!(!com1_stdin("type=stdout,console,stdin"));
         assert!(com1_stdin("type=stdout"));
+    }
+
+    #[test]
+    fn no_default_serial_omits_unconfigured_com_ports() {
+        // Default keeps all 4 COM ports.
+        let default_cfg = config_from_args(&["/dev/null"]);
+        assert!(!default_cfg.no_default_serial);
+        for num in 1..=4 {
+            assert!(default_cfg
+                .serial_parameters
+                .contains_key(&(SerialHardware::Serial, num)));
+        }
+
+        // --no-default-serial with no --serial adds zero COM ports.
+        let none_cfg = config_from_args(&["--no-default-serial", "/dev/null"]);
+        assert!(none_cfg.no_default_serial);
+        assert!(none_cfg.serial_parameters.is_empty());
+
+        // --no-default-serial with explicit COM1 keeps only COM1 (no COM2-COM4 sinks).
+        let com1_only = config_from_args(&[
+            "--no-default-serial",
+            "--serial",
+            "type=stdout,hardware=serial,num=1,console=true",
+            "/dev/null",
+        ]);
+        assert!(com1_only.no_default_serial);
+        assert_eq!(com1_only.serial_parameters.len(), 1);
+        assert!(com1_only
+            .serial_parameters
+            .contains_key(&(SerialHardware::Serial, 1)));
     }
 
     #[test]

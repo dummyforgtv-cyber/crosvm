@@ -841,9 +841,6 @@ pub enum DeviceRegistrationError {
     /// VFIO device is missing a DT symbol.
     #[error("cannot match VFIO device to DT node due to a missing symbol")]
     MissingDeviceTreeSymbol,
-    /// Missing a required serial device.
-    #[error("missing required serial device {0}")]
-    MissingRequiredSerialDevice(u8),
     /// Could not add a device to the mmio bus.
     #[error("failed to add to mmio bus: {0}")]
     MmioInsert(BusError),

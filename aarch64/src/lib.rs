@@ -875,12 +875,22 @@ impl arch::LinuxArch for AArch64 {
             queue_id: 0,
             device_name: Serial::debug_label(),
         };
-        irq_chip
-            .register_edge_irq_event(AARCH64_SERIAL_1_3_IRQ, &com_evt_1_3, source.clone())
-            .map_err(Error::RegisterIrqfd)?;
-        irq_chip
-            .register_edge_irq_event(AARCH64_SERIAL_2_4_IRQ, &com_evt_2_4, source)
-            .map_err(Error::RegisterIrqfd)?;
+        if serial_devices
+            .iter()
+            .any(|d| d.irq == AARCH64_SERIAL_1_3_IRQ)
+        {
+            irq_chip
+                .register_edge_irq_event(AARCH64_SERIAL_1_3_IRQ, &com_evt_1_3, source.clone())
+                .map_err(Error::RegisterIrqfd)?;
+        }
+        if serial_devices
+            .iter()
+            .any(|d| d.irq == AARCH64_SERIAL_2_4_IRQ)
+        {
+            irq_chip
+                .register_edge_irq_event(AARCH64_SERIAL_2_4_IRQ, &com_evt_2_4, source)
+                .map_err(Error::RegisterIrqfd)?;
+        }
 
         mmio_bus
             .insert(
