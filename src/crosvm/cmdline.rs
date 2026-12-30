@@ -1555,6 +1555,11 @@ pub struct RunCommand {
     /// don't use virtio-balloon device in the guest
     pub no_balloon: Option<bool>,
 
+    #[argh(switch)]
+    /// don't create default serial devices (COM1-COM4); only explicitly configured --serial
+    /// devices will be created
+    pub no_default_serial: Option<bool>,
+
     #[cfg(target_arch = "x86_64")]
     #[argh(switch)]
     /// don't use legacy KBD devices emulation
@@ -2507,6 +2512,7 @@ impl TryFrom<RunCommand> for super::config::Config {
 
         cfg.vcpu_cgroup_path = cmd.vcpu_cgroup_path;
 
+        cfg.no_default_serial = cmd.no_default_serial.unwrap_or_default();
         cfg.no_smt = cmd.no_smt.unwrap_or_default();
 
         if let Some(rt_cpus) = cmd.rt_cpus {
