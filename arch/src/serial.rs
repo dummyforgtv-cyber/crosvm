@@ -110,8 +110,8 @@ pub struct SerialDeviceInfo {
 /// * `com_evt_1_3` - irq and event for com1 and com3
 /// * `com_evt_1_4` - irq and event for com2 and com4
 /// * `serial_parameters` - definitions of serial parameter configurations.
-/// * `serial_jail` - minijail object cloned for use with each serial device. All four of the
-///   traditional PC-style serial ports (COM1-COM4) must be specified.
+/// * `serial_jail` - minijail object cloned for use with each configured serial device. Any
+///   unspecified COM1-COM4 ports are skipped.
 pub fn add_serial_devices(
     protection_type: ProtectionType,
     io_bus: &Bus,
@@ -123,6 +123,10 @@ pub fn add_serial_devices(
 ) -> std::result::Result<Vec<SerialDeviceInfo>, DeviceRegistrationError> {
     let mut devices = Vec::new();
     for com_num in 0..=3 {
+        let Some(param) = serial_parameters.get(&(SerialHardware::Serial, com_num + 1)) else {
+            continue;
+        };
+
         let com_evt = match com_num {
             0 => &com_evt_1_3,
             1 => &com_evt_2_4,
@@ -132,12 +136,6 @@ pub fn add_serial_devices(
         };
 
         let (irq, com_evt) = (com_evt.0, com_evt.1);
-
-        let param = serial_parameters
-            .get(&(SerialHardware::Serial, com_num + 1))
-            .ok_or(DeviceRegistrationError::MissingRequiredSerialDevice(
-                com_num + 1,
-            ))?;
 
         let mut preserved_descriptors = Vec::new();
         let com = param
@@ -236,13 +234,17 @@ pub fn get_serial_cmdline(
         .next()
     {
         Some((SerialHardware::Serial, num)) => {
-            if let Some(serial_device) = serial_devices.get(*num as usize - 1) {
-                cmdline
-                    .insert(
-                        "earlycon",
-                        &format!("uart8250,{},0x{:x}", serial_io_type, serial_device.address),
-                    )
-                    .map_err(GetSerialCmdlineError::KernelCmdline)?;
+            if let Some(expected_addr) = SERIAL_ADDR.get((*num as usize).saturating_sub(1)) {
+                if let Some(serial_device) =
+                    serial_devices.iter().find(|d| d.address == *expected_addr)
+                {
+                    cmdline
+                        .insert(
+                            "earlycon",
+                            &format!("uart8250,{},0x{:x}", serial_io_type, serial_device.address),
+                        )
+                        .map_err(GetSerialCmdlineError::KernelCmdline)?;
+                }
             }
         }
         Some((hw, _num)) => {
@@ -476,5 +478,61 @@ mod tests {
         .unwrap();
         get_serial_cmdline(&mut cmdline, &serial_parameters, "io", &serial_devices)
             .expect_err("get_serial_cmdline succeeded");
+    }
+
+    #[test]
+    fn add_serial_devices_skips_unconfigured_ports() {
+        let io_bus = Bus::new(BusType::Io);
+        let evt1_3 = Event::new().unwrap();
+        let evt2_4 = Event::new().unwrap();
+
+        // Empty serial_parameters creates zero serial devices.
+        let empty = BTreeMap::new();
+        let devices = add_serial_devices(
+            ProtectionType::Unprotected,
+            &io_bus,
+            (4, &evt1_3),
+            (3, &evt2_4),
+            &empty,
+            None,
+            #[cfg(feature = "swap")]
+            &mut None,
+        )
+        .unwrap();
+        assert!(devices.is_empty());
+
+        // Configuring only COM2 with earlycon still sets earlycon address to 0x2f8.
+        let mut only_com2 = BTreeMap::new();
+        only_com2.insert(
+            (SerialHardware::Serial, 2),
+            SerialParameters {
+                type_: SerialType::Sink,
+                hardware: SerialHardware::Serial,
+                num: 2,
+                console: true,
+                earlycon: true,
+                ..Default::default()
+            },
+        );
+        let devices = add_serial_devices(
+            ProtectionType::Unprotected,
+            &io_bus,
+            (4, &evt1_3),
+            (3, &evt2_4),
+            &only_com2,
+            None,
+            #[cfg(feature = "swap")]
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].address, SERIAL_ADDR[1]);
+        assert_eq!(devices[0].irq, 3);
+
+        let mut cmdline = Cmdline::new();
+        get_serial_cmdline(&mut cmdline, &only_com2, "io", &devices).unwrap();
+        let cmdline_str = cmdline.as_str();
+        assert!(cmdline_str.contains("console=ttyS1"));
+        assert!(cmdline_str.contains("earlycon=uart8250,io,0x2f8"));
     }
 }
