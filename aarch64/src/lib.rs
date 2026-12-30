@@ -369,6 +369,8 @@ pub enum Error {
     Unsupported,
     #[error("failed to initialize VCPU: {0}")]
     VcpuInit(base::Error),
+    #[error("failed waiting for sandboxed devices to activate: {0}")]
+    WaitForDevices(anyhow::Error),
     #[error("error writing guest memory: {0}")]
     WriteGuestMemory(GuestMemoryError),
     #[error("error writing CPU register: {0}")]
@@ -1136,6 +1138,15 @@ impl arch::LinuxArch for AArch64 {
             AARCH64_FDT_MAX_SIZE.try_into().unwrap(),
         )
         .map_err(Error::InitVmError)?;
+
+        pci_root
+            .lock()
+            .finalize_pci_config_mappings(&mut &*vm)
+            .map_err(|e| {
+                Error::CreatePciRoot(arch::DeviceRegistrationError::PciRootAddDevice(e))
+            })?;
+        io_bus.wait_for_devices().map_err(Error::WaitForDevices)?;
+        mmio_bus.wait_for_devices().map_err(Error::WaitForDevices)?;
 
         let vm_request_tubes = vec![vmwdt_host_tube, vcpufreq_host_tube];
 

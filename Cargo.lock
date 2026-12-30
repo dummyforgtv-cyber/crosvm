@@ -2957,6 +2957,7 @@ dependencies = [
 name = "riscv64"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "arch",
  "base",
  "cros_fdt",
