@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use std::arch::x86_64::CpuidResult;
 use std::arch::x86_64::__cpuid;
 use std::arch::x86_64::__cpuid_count;
-use std::arch::x86_64::CpuidResult;
 use std::cmp;
 use std::result;
 
@@ -345,6 +345,42 @@ fn filter_cpuid(cpuid: &mut hypervisor::CpuId, ctx: &CpuIdContext) {
         })
     }
 
+    // KVM_GET_SUPPORTED_CPUID (notably on AMD hosts) may return leaf 0xB or 0x1F with only
+    // subleaf 0 (and no subleaf 1). If `adjust_cpuid` populates subleaf 0 (SMT level) without
+    // subleaf 1 (CORE level), Linux treats the SMT shift as the package boundary and splits
+    // cores across separate physical packages. Ensure subleaf 1 (CORE) and subleaf 2
+    // (terminator) exist whenever subleaf 0 is present and we are synthesizing guest topology.
+    if !ctx.cpu_config.host_cpu_topology {
+        for topo_leaf in [0xB, 0x1F] {
+            if let Some(subleaf0) = cpuid
+                .cpu_id_entries
+                .iter()
+                .find(|e| e.function == topo_leaf && e.index == 0)
+            {
+                let flags = subleaf0.flags;
+                for idx in [1u32, 2u32] {
+                    if !cpuid
+                        .cpu_id_entries
+                        .iter()
+                        .any(|e| e.function == topo_leaf && e.index == idx)
+                    {
+                        cpuid.cpu_id_entries.push(CpuIdEntry {
+                            function: topo_leaf,
+                            index: idx,
+                            flags,
+                            cpuid: CpuidResult {
+                                eax: 0,
+                                ebx: 0,
+                                ecx: 0,
+                                edx: 0,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let entries = &mut cpuid.cpu_id_entries;
     for entry in entries.iter_mut() {
         adjust_cpuid(entry, ctx);
@@ -568,5 +604,72 @@ mod tests {
         let none = [ecx_entry(VMX_LEAF, 0), ecx_entry(SVM_LEAF, 0)];
         assert!(!nested_feature_available(&none, CpuManufacturer::Intel));
         assert!(!nested_feature_available(&none, CpuManufacturer::Amd));
+    }
+
+    #[test]
+    fn filter_cpuid_adds_missing_0xb_core_subleaf() {
+        let ctx = CpuIdContext::new(
+            5,
+            8,
+            None,
+            CpuConfigX86_64 {
+                force_calibrated_tsc_leaf: false,
+                host_cpu_topology: false,
+                enable_hwp: false,
+                no_smt: true,
+                itmt: false,
+                hybrid_type: None,
+                nested: NestedMode::Off,
+            },
+            false,
+            fake_cpuid_count,
+            fake_cpuid,
+        );
+        let mut cpuid = hypervisor::CpuId::new(4);
+        cpuid.cpu_id_entries.push(CpuIdEntry {
+            function: 0xB,
+            index: 0,
+            flags: 1,
+            cpuid: CpuidResult {
+                eax: 0,
+                ebx: 0,
+                ecx: 0,
+                edx: 8,
+            },
+        });
+        filter_cpuid(&mut cpuid, &ctx);
+
+        let sub0 = cpuid
+            .cpu_id_entries
+            .iter()
+            .find(|e| e.function == 0xB && e.index == 0)
+            .expect("missing 0xB subleaf 0");
+        assert_eq!(sub0.cpuid.eax, 0);
+        assert_eq!(sub0.cpuid.ebx, 1);
+        assert_eq!(sub0.cpuid.ecx, ECX_TOPO_SMT_TYPE << ECX_TOPO_TYPE_SHIFT);
+        assert_eq!(sub0.cpuid.edx, 5);
+
+        let sub1 = cpuid
+            .cpu_id_entries
+            .iter()
+            .find(|e| e.function == 0xB && e.index == 1)
+            .expect("missing synthesized 0xB subleaf 1");
+        assert_eq!(sub1.flags, 1);
+        assert_eq!(sub1.cpuid.eax, 3);
+        assert_eq!(sub1.cpuid.ebx, 8);
+        assert_eq!(
+            sub1.cpuid.ecx,
+            (ECX_TOPO_CORE_TYPE << ECX_TOPO_TYPE_SHIFT) | 1
+        );
+        assert_eq!(sub1.cpuid.edx, 5);
+
+        let sub2 = cpuid
+            .cpu_id_entries
+            .iter()
+            .find(|e| e.function == 0xB && e.index == 2)
+            .expect("missing synthesized 0xB subleaf 2 terminator");
+        assert_eq!(sub2.cpuid.eax, 0);
+        assert_eq!(sub2.cpuid.ebx, 0);
+        assert_eq!(sub2.cpuid.ecx, 0);
     }
 }
