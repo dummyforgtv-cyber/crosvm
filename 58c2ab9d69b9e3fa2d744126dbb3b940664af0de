@@ -1,0 +1,72 @@
+Status: Ready for handoff (removed from `http-api`, standalone on `lazy-restore`).
+Base commit: a46a89731 ("cros_async: retry uring cancellations on drop").
+Related HTTP API wiring: previously commit 2f57aacc7 on `http-api` (dropped from
+local `http-api`, which now sits at f04048d54). Re-apply RestoreConfig.prefault
+-> --restore-mem-mode / --restore-prefault once the memory restore design lands.
+
+What is implemented on this branch:
+- Sparse offset-aligned memory snapshots (`MemorySnapshotFormat::Sparse` in
+  vm_memory/src/guest_memory.rs, defaulting to `Packed` via serde for 100%
+  backwards compatibility with existing packed, LZ4-compressed, and encrypted
+  snapshots).
+  - Uncompressed, unencrypted `do_snapshot` writes only SEEK_DATA non-zero
+    ranges at back-to-back page-aligned per-region offsets
+    (file_offset = sum(size_0..size_i)) and sets logical length to total guest
+    RAM so holes take 0 disk blocks without SIGBUS on mmap.
+  - Added SnapshotWriter/SnapshotReader::raw_fragment_file() and is_encrypted()
+    in snapshot/src/lib.rs.
+- Linux MAP_PRIVATE copy-on-write (CoW) restore:
+  - base/src/sys/linux/mmap.rs: MemoryMappingBuilder::map_private(),
+    in-place MAP_PRIVATE | MAP_FIXED [| MAP_POPULATE] remap_file_private(), and
+    remove_private_range().
+  - vm_memory/src/guest_memory.rs (+ sys/linux.rs): GuestMemory::restore_cow()
+    and restore_from_file(); per-region `is_private: AtomicBool` so
+    remove_range()/zero_range() never touch the backing snapshot file and
+    re-snapshotting scans non-zero pages directly instead of stale SEEK_DATA.
+  - vm_control/src/lib.rs: RestoreMemMode::{Copy, Cow} and
+    RestoreMemoryOptions { mode, prefault }.
+  - src/crosvm/{cmdline,config,sys/linux}.rs: `--restore-mem-mode <copy|cow>`
+    and `--restore-prefault` CLI flags.
+
+Handoff notes for dirty log & live migration with standalone `crosvm devices`
+(vhost-user processes):
+- Why `cow` mode currently REJECTS `--vhost-user`:
+  MAP_PRIVATE dirty pages stay private to the VMM's mm_struct and are NOT
+  shared across processes, so standalone `crosvm devices` vhost-user backends
+  would not see guest RAM writes (and their writes via memfd would diverge).
+  `validate_config` (src/crosvm/config.rs) explicitly rejects
+  `--restore-mem-mode=cow` when combined with:
+  - sandboxing enabled (requires `--disable-sandbox`)
+  - `--vhost-user` devices
+  - always-jailed devices (`virtio-fs`, `pmem-ext2`)
+  - `--swap`
+  - `--vfio`
+  - protected VMs (`isolates_memory()`)
+  Plus a runtime check in `run_vm` (src/crosvm/sys/linux.rs) if any device
+  stub carries `jail.is_some()`.
+- What IS directly reusable for standalone vhost-user / dirty-log / migration:
+  - `MemorySnapshotFormat::Sparse` gives the exact offset-aligned backing file
+    layout needed for a cross-process userfaultfd (uffd) lazy-restore backend
+    that faults pages into a shared `memfd` mapped by both crosvm and
+    standalone `crosvm devices` processes (compatible with VHOST_USER_SET_LOG_BASE
+    and KVM_MEM_LOG_DIRTY_PAGES).
+  - The existing `swap/` crate's userfaultfd monitor (controller.rs,
+    page_handler.rs, userfaultfd.rs) is the main hook point, though it is
+    currently coupled to a mutable O_TMPFILE SwapFile (truncates/punches holes
+    after swap-in) and full-size StagingMemory. Extending it for read-only
+    shared sparse snapshot backing + pre-populated bitmaps from `data_ranges`
+    is the next logical step for sandboxed/vhost-user lazy restore.
+  - Note: for dirty-page tracking on a re-snapshot of a CoW-restored VM,
+    `is_private` currently triggers a full non-zero scan rather than reading
+    a dirty bitmap or SEEK_DATA.
+
+Verification already passed on 58c2ab9d6:
+- cargo test -p vm_memory -p snapshot (25 unit + 14 doc tests; includes sparse
+  disk-usage, legacy packed/LZ4 compat, two-instance CoW isolation, and
+  /proc/self/smaps RSS check showing 0 KiB on prefault=false vs >=256 KiB on
+  prefault=true)
+- cargo test -p base --lib mmap (28 passed)
+- cargo test -p vm_control --lib (5 passed)
+- cargo test --bin crosvm (135 passed, incl. CLI parsing & validation guards)
+- cargo clippy --no-deps -p vm_memory -p snapshot -p base --all-targets -- -D warnings
+- cargo check (x86_64)
